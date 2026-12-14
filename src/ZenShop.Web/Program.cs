@@ -9,9 +9,10 @@ builder.Services.AddSingleton<ShopResolver>();
 
 var app = builder.Build();
 
-// Serves wwwroot/sitemaps/* (and anything else in wwwroot) when the files exist.
-// /robots.txt and /sitemaps/* are deliberately left free for the sitemap phase.
+// /sitemaps/{file} is served from wwwroot/sitemaps/{shop}/{file}, written by the ZenShop.Sitemaps.* tools.
+app.UseShopSitemaps();
 app.UseStaticFiles();
+app.MapRobotsTxt();
 
 app.MapGet("/", (HttpRequest req, ShopResolver shops) => $"{shops.Resolve(req)} mock shop");
 app.MapProductPages();

@@ -1,6 +1,8 @@
 # ZenShop sitemap proof of concept: mock shop data
 
-Mock data and a minimal website for **ZenLuxe** and **ZenPlus**, used to test XML sitemap generation tools at realistic scale. Sitemap generation itself is the next phase. See [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for the goals.
+Mock data and a minimal website for **ZenLuxe** and **ZenPlus**, used to test XML sitemap generation tools at realistic scale. See [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for the goals.
+
+Tools tested so far: [X.Web.Sitemap](#xwebsitemap).
 
 ## Prerequisites
 
@@ -85,7 +87,7 @@ The SKU is parsed from the **raw request target**, because ASP.NET Core leaves `
 
 **Choosing the shop:** the request's host name is matched against `Shops:<shop>:Hosts` (e.g. `zenplus.localhost`, `zenluxe.localhost`). Otherwise the `Shop` setting decides; the two launch profiles set it. Canonical URLs use `Shops:<shop>:BaseUrl` (`https://zenluxe.example` / `https://zenplus.example`). Leave `BaseUrl` empty to use the request's own scheme and host.
 
-**Left free for the sitemap phase:** `/robots.txt` and `/sitemaps/*`. Static files in `src/ZenShop.Web/wwwroot/` are served, so generated files in `wwwroot/sitemaps/` show up at `/sitemaps/...` without a restart.
+**Sitemaps:** `/sitemaps/{file}` is served from `wwwroot/sitemaps/{shop}/{file}` for the shop the request resolves to, so each host only sees its own sitemaps. New files show up without a restart. `/robots.txt` allows everything and adds a `Sitemap:` line pointing to `{BaseUrl}/sitemaps/sitemap-index.xml` once that file exists.
 
 ## Configuration
 
@@ -104,13 +106,78 @@ Override the connection string anywhere with the environment variable `Connectio
 
 `docker-compose.yml` tunes Postgres for bulk loads, including `synchronous_commit=off`. These settings are for development only.
 
-## For the sitemap phase
+## Sitemap tools
 
-Add `src/ZenShop.Sitemaps.<Tool>/` projects that reference `ZenShop.Data`. Useful pieces:
+Each tool under test gets its own console project, `src/ZenShop.Sitemaps.<Tool>/`, with the same two commands:
+
+```sh
+<tool> generate --shop zenplus   # write sitemaps + index to a staging folder, then swap it in
+<tool> verify   --shop zenplus   # check the published sitemaps against the database and the web app
+```
+
+Shared pieces:
 
 - `ZenShop.Data.Queries.ListedItemReader.ReadBatchesAsync(dataSource, shop, batchSize)` streams `(Id, SellerId, Sku, UpdatedAt)` for all Listed items of a shop in keyset order.
 - `ZenShop.Data.ProductUrl.Absolute(baseUrl, sellerId, sku)` builds the same escaped URL the web app uses as its canonical.
-- `verify-web` checks that the web app still resolves URLs correctly.
+- `ZenShop.Sitemaps.Common` holds:
+  - command-line and configuration handling (`ToolContext`)
+  - output paths (`SitemapPaths`), with files written to `src/ZenShop.Web/wwwroot/sitemaps/{shop}/`
+  - atomic publishing from a staging folder (`SitemapPublisher`)
+  - timing and memory reporting (`RunStats`)
+  - the validator (`SitemapValidator`)
+
+**What `verify` checks.** It does this the same way for every tool:
+
+- The index lists every sitemap file, and there are no stray files.
+- Each file has at most 50,000 URLs and is at most 50 MB.
+- Every `<loc>` is correctly percent-encoded (RFC 3986 path characters only).
+- The URLs decode to exactly the shop's Listed items: none missing, extra or duplicated.
+- Every `<lastmod>` equals `UpdatedAt`, to the second.
+- If the web app is running: the index, `robots.txt`, 20 random product URLs and 20 with escaped characters return 200. `--http-samples 0` skips this.
+
+The tools' `appsettings.json` holds the public base URL per shop. It must match `Shops:<shop>:BaseUrl` in ZenShop.Web.
+
+### X.Web.Sitemap
+
+[X.Web.Sitemap](https://github.com/a-gubskiy/X.Web.Sitemap) 3.0.0, in `src/ZenShop.Sitemaps.XWebSitemap`.
+
+```sh
+dotnet build -c Release
+alias xws=src/ZenShop.Sitemaps.XWebSitemap/bin/Release/net10.0/ZenShop.Sitemaps.XWebSitemap
+xws generate --shop zenplus                    # batched mode (default)
+xws generate --shop zenplus --mode generator   # the library's SitemapGenerator over all URLs
+xws verify --shop zenplus
+```
+
+Modes:
+
+- **`batched`** reads 50,000 Listed items at a time and saves each batch as one `Sitemap`, so memory stays flat. The index's `lastmod` per file is the newest `UpdatedAt` in it.
+- **`generator`** passes all URLs to the library's `SitemapGenerator.GenerateSitemaps`, as its README suggests. The index's `lastmod` is the run time.
+
+Results for ZenPlus: 2.93M Listed items, 59 files of up to 50,000 URLs each, 459 MB uncompressed.
+
+| Mode | Time | Peak memory | `verify` |
+|---|---|---|---|
+| batched | 31 s | ~370 MB | passes |
+| generator | 26 s | ~2.0 GB | passes |
+
+ZenLuxe (150k URLs, 4 files) takes about 3-4 s in batched mode.
+
+**Findings:**
+
+1. **No URL escaping.** `<loc>` is written exactly as given and only XML-escaped (`&` → `&amp;`). With raw SKUs (`--unescaped`), ZenLuxe got:
+   - 1,296 invalid URLs containing spaces, `#`, `?` and Japanese characters;
+   - 50 URLs that are valid but point to the wrong product, where a SKU's `%B7` is read as an escape.
+
+   Pass URLs that are already escaped; `ProductUrl.Absolute` does this.
+2. **`<priority>0.0</priority>` by default.** `Url.Priority` is a non-nullable `double` that is always written. An object initializer that doesn't set it makes every URL claim the lowest priority. `Url.CreateUrl` defaults it to 0.5. We set 0.5 (the protocol default); it can't be left out.
+3. **Default split of 5,000 URLs per file**, not the protocol's 50,000. Set `SitemapGenerator.MaxNumberOfUrlsPerSitemap`. Note that `Sitemap.Save` doesn't split.
+4. **`SitemapGenerator` holds the full list in memory.** It took about 2 GB for 3M URLs. Building one `Sitemap` per batch avoids that.
+5. **No gzip and no incremental updates.** Every run regenerates all files. 459 MB uncompressed for ZenPlus is large to write daily. Gzip would need our own post-processing step.
+6. **Correct details:**
+   - `lastmod` is W3C datetime in UTC, truncated to seconds.
+   - Files are UTF-8 without a BOM.
+   - The index has the right namespace, with harmless extra `xsi`/`xsd` declarations.
 
 ## Schema changes
 

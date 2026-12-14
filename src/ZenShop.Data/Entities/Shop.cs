@@ -14,4 +14,7 @@ public static class ShopParser
         Enum.TryParse<Shop>(value, ignoreCase: true, out var shop) && Enum.IsDefined(shop)
             ? shop
             : throw new ArgumentException($"Unknown shop '{value}'. Use zenluxe or zenplus.");
+
+    /// <summary>Lower-case name used in folders and CLI arguments: "zenluxe" / "zenplus".</summary>
+    public static string Slug(this Shop shop) => shop.ToString().ToLowerInvariant();
 }

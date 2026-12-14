@@ -1,0 +1,207 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using System.Xml;
+using Npgsql;
+using ZenShop.Data;
+using ZenShop.Data.Entities;
+using ZenShop.Data.Queries;
+
+namespace ZenShop.Sitemaps.Common;
+
+/// <summary>
+/// Checks a shop's published sitemaps against the database, the same way for every tool:
+/// protocol limits, URL escaping, exactly the Listed items (no missing, extra or duplicate URLs),
+/// lastmod = UpdatedAt, and optionally that a sample of URLs resolves on the running web app.
+/// </summary>
+public static partial class SitemapValidator
+{
+    private const string Ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
+
+    // RFC 3986 path characters: unreserved, sub-delims, ':' '@', or a %XX escape. Anything else (space, '#', '?',
+    // non-ASCII, a bare '%') makes the URL invalid or changes its meaning.
+    [GeneratedRegex(@"^(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+$")]
+    private static partial Regex ValidPathSegment();
+
+    public sealed class Report
+    {
+        public long Expected, Found, Duplicates, Unexpected, BadEscaping, LastModMismatch, LastModMissing, Missing;
+        public int Files, MaxUrlsInFile; public long MaxFileBytes;
+        public readonly List<string> Errors = [];
+        public readonly List<string> Samples = [];
+        public readonly SortedDictionary<string, long> Priorities = new(), ChangeFreqs = new();
+        public bool Ok => Errors.Count == 0;
+        public void Error(string msg) { if (Errors.Count < 200) Errors.Add(msg); }
+        public void Sample(string msg) { if (Samples.Count < 20) Samples.Add(msg); }
+    }
+
+    public static async Task<Report> ValidateAsync(string connectionString, Shop shop, string folder, string baseUrl, string? webUrl, int httpSamples)
+    {
+        var sw = Stopwatch.StartNew();
+        var report = new Report();
+        baseUrl = baseUrl.TrimEnd('/');
+        var productPrefix = baseUrl + ProductUrl.PathPrefix;
+        var sitemapPrefix = baseUrl + SitemapPaths.UrlPrefix;
+
+        // 1. What should be in the sitemaps: every Listed item, keyed by "sellerId:sku" (decoded).
+        await using var db = NpgsqlDataSource.Create(connectionString);
+        var expected = new Dictionary<string, DateTime>();
+        await foreach (var batch in ListedItemReader.ReadBatchesAsync(db, shop))
+            foreach (var i in batch) expected[$"{i.SellerId}:{i.Sku}"] = i.UpdatedAt;
+        report.Expected = expected.Count;
+        Console.WriteLine($"  loaded {expected.Count:N0} Listed items from the database in {sw.Elapsed.TotalSeconds:F1}s");
+
+        // 2. The index.
+        var indexPath = Path.Combine(folder, SitemapPaths.IndexFileName);
+        if (!File.Exists(indexPath)) { report.Error($"missing {indexPath}"); return report; }
+        var sitemapFiles = new List<string>();
+        using (var r = XmlReader.Create(indexPath))
+        {
+            r.MoveToContent();
+            if (r.LocalName != "sitemapindex" || r.NamespaceURI != Ns) report.Error($"index root is <{r.Name} xmlns=\"{r.NamespaceURI}\">");
+            while (r.ReadToFollowing("loc", Ns))
+            {
+                var loc = r.ReadElementContentAsString().Trim();
+                if (!loc.StartsWith(sitemapPrefix, StringComparison.Ordinal)) { report.Error($"index entry outside {sitemapPrefix}: {loc}"); continue; }
+                var file = Path.Combine(folder, loc[sitemapPrefix.Length..]);
+                if (!File.Exists(file)) report.Error($"index entry has no file: {loc}");
+                else sitemapFiles.Add(file);
+            }
+        }
+        if (sitemapFiles.Count > SitemapPaths.MaxUrlsPerFile) report.Error($"index lists {sitemapFiles.Count} sitemaps (max {SitemapPaths.MaxUrlsPerFile})");
+        var unreferenced = Directory.GetFiles(folder).Select(Path.GetFullPath)
+            .Except(sitemapFiles.Select(Path.GetFullPath).Append(Path.GetFullPath(indexPath))).ToList();
+        foreach (var f in unreferenced) report.Error($"file not in index: {Path.GetFileName(f)}");
+        report.Files = sitemapFiles.Count;
+
+        // 3. Every URL in every sitemap.
+        var seen = new HashSet<string>(expected.Count);
+        var oddLocs = new List<string>();
+        var allLocs = new List<string>();
+        foreach (var file in sitemapFiles)
+        {
+            var bytes = new FileInfo(file).Length;
+            report.MaxFileBytes = Math.Max(report.MaxFileBytes, bytes);
+            if (bytes > SitemapPaths.MaxFileBytes) report.Error($"{Path.GetFileName(file)} is {bytes:N0} bytes (max {SitemapPaths.MaxFileBytes:N0})");
+
+            var count = 0;
+            using var r = XmlReader.Create(file);
+            r.MoveToContent();
+            if (r.LocalName != "urlset" || r.NamespaceURI != Ns) report.Error($"{Path.GetFileName(file)}: root is <{r.Name} xmlns=\"{r.NamespaceURI}\">");
+            while (r.ReadToFollowing("url", Ns))
+            {
+                count++;
+                string? loc = null, lastmod = null;
+                using (var u = r.ReadSubtree())
+                {
+                    while (u.Read())
+                    {
+                        if (u.NodeType != XmlNodeType.Element) continue;
+                        switch (u.LocalName)
+                        {
+                            case "loc": loc = u.ReadElementContentAsString().Trim(); break;
+                            case "lastmod": lastmod = u.ReadElementContentAsString().Trim(); break;
+                            case "priority": Tally(report.Priorities, u.ReadElementContentAsString().Trim()); break;
+                            case "changefreq": Tally(report.ChangeFreqs, u.ReadElementContentAsString().Trim()); break;
+                        }
+                    }
+                }
+                report.Found++;
+                if (loc is null) { report.Error($"{Path.GetFileName(file)}: <url> without <loc>"); continue; }
+                CheckLoc(report, loc, lastmod, productPrefix, expected, seen);
+                if (allLocs.Count < 1_000_000) allLocs.Add(loc);
+                if (oddLocs.Count < 10_000 && loc.Contains('%')) oddLocs.Add(loc);
+            }
+            report.MaxUrlsInFile = Math.Max(report.MaxUrlsInFile, count);
+            if (count > SitemapPaths.MaxUrlsPerFile) report.Error($"{Path.GetFileName(file)} has {count:N0} URLs (max {SitemapPaths.MaxUrlsPerFile:N0})");
+        }
+
+        report.Missing = expected.Count - seen.Count;
+        if (report.Missing > 0)
+        {
+            report.Error($"{report.Missing:N0} Listed items are missing from the sitemaps");
+            foreach (var k in expected.Keys.Where(k => !seen.Contains(k)).Take(5)) report.Sample($"missing: {k}");
+        }
+        Console.WriteLine($"  checked {report.Found:N0} URLs in {report.Files} files in {sw.Elapsed.TotalSeconds:F1}s");
+
+        // 4. Optional HTTP spot check against the running web app.
+        if (webUrl is { Length: > 0 } && httpSamples > 0)
+            await HttpCheckAsync(report, baseUrl, webUrl.TrimEnd('/'), allLocs, oddLocs, httpSamples);
+
+        return report;
+    }
+
+    private static void CheckLoc(Report report, string loc, string? lastmod, string productPrefix,
+                                 Dictionary<string, DateTime> expected, HashSet<string> seen)
+    {
+        if (!loc.StartsWith(productPrefix, StringComparison.Ordinal))
+        {
+            report.Unexpected++; report.Error($"URL outside {productPrefix}: {loc}"); return;
+        }
+        var rest = loc[productPrefix.Length..];
+        if (!ValidPathSegment().IsMatch(rest))
+        {
+            report.BadEscaping++; report.Error($"not correctly escaped: {loc}");
+        }
+        if (!ProductUrl.TryParse(rest, out var sellerId, out var sku))
+        {
+            report.Unexpected++; report.Error($"not a product URL: {loc}"); return;
+        }
+        var key = $"{sellerId}:{sku}";
+        if (!seen.Add(key)) { report.Duplicates++; report.Error($"duplicate: {loc}"); return; }
+        if (!expected.TryGetValue(key, out var updatedAt))
+        {
+            report.Unexpected++; report.Error($"not a Listed item (sold, gone or mis-escaped): {loc}"); return;
+        }
+        if (lastmod is null) { report.LastModMissing++; return; }
+        if (!DateTimeOffset.TryParse(lastmod, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var lm)
+            || Math.Abs((lm.UtcDateTime - updatedAt).TotalSeconds) >= 1)
+        {
+            report.LastModMismatch++;
+            if (report.LastModMismatch <= 5) report.Error($"lastmod {lastmod} != UpdatedAt {updatedAt:O} for {loc}");
+        }
+    }
+
+    private static async Task HttpCheckAsync(Report report, string baseUrl, string webUrl, List<string> all, List<string> odd, int n)
+    {
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false });
+        var rng = new Random(42);
+        var picks = Enumerable.Range(0, Math.Min(n, all.Count)).Select(_ => all[rng.Next(all.Count)])
+            .Concat(Enumerable.Range(0, Math.Min(n, odd.Count)).Select(_ => odd[rng.Next(odd.Count)]))
+            .Prepend(baseUrl + SitemapPaths.UrlPrefix + SitemapPaths.IndexFileName)
+            .Distinct().ToList();
+
+        var failed = 0;
+        foreach (var url in picks)
+        {
+            var local = webUrl + url[baseUrl.Length..];
+            try
+            {
+                using var resp = await http.GetAsync(new Uri(local));
+                if ((int)resp.StatusCode != 200) { failed++; report.Error($"HTTP {(int)resp.StatusCode}: {local}"); }
+            }
+            catch (HttpRequestException e) { failed++; report.Error($"HTTP error {e.Message}: {local}"); }
+        }
+
+        var robots = await http.GetStringAsync(webUrl + "/robots.txt");
+        var expectedLine = $"Sitemap: {baseUrl}{SitemapPaths.UrlPrefix}{SitemapPaths.IndexFileName}";
+        if (!robots.Contains(expectedLine)) { failed++; report.Error($"robots.txt has no '{expectedLine}'"); }
+        var total = picks.Count + 1;
+        Console.WriteLine($"  HTTP: {total - failed} of {total} requests OK against {webUrl} (index, robots.txt, {picks.Count - 1} product URLs, {Math.Min(n, odd.Count)} with escaped characters)");
+    }
+
+    private static void Tally(SortedDictionary<string, long> d, string v) => d[v] = d.GetValueOrDefault(v) + 1;
+
+    public static void Print(Report r)
+    {
+        Console.WriteLine($"  expected {r.Expected:N0}, found {r.Found:N0}, missing {r.Missing:N0}, unexpected {r.Unexpected:N0}, duplicates {r.Duplicates:N0}, " +
+                          $"bad escaping {r.BadEscaping:N0}, lastmod mismatches {r.LastModMismatch:N0}, without lastmod {r.LastModMissing:N0}");
+        Console.WriteLine($"  {r.Files} files, max {r.MaxUrlsInFile:N0} URLs and {r.MaxFileBytes / 1024.0 / 1024:N1} MB per file");
+        if (r.Priorities.Count > 0) Console.WriteLine($"  <priority> values: {string.Join(", ", r.Priorities.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
+        if (r.ChangeFreqs.Count > 0) Console.WriteLine($"  <changefreq> values: {string.Join(", ", r.ChangeFreqs.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
+        foreach (var e in r.Errors.Take(20)) Console.WriteLine($"  ERROR {e}");
+        if (r.Errors.Count > 20) Console.WriteLine($"  ... {r.Errors.Count - 20} more errors");
+        foreach (var s in r.Samples) Console.WriteLine($"  {s}");
+        Console.WriteLine(r.Ok ? "  Sitemaps are valid." : "  Sitemaps have errors.");
+    }
+}

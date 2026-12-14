@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ZenShop.Data\ZenShop.Data.csproj" />
+    <ProjectReference Include="..\ZenShop.Sitemaps.Common\ZenShop.Sitemaps.Common.csproj" />
   </ItemGroup>
 
   <PropertyGroup>
