@@ -211,9 +211,13 @@ public static partial class SitemapValidator
             catch (HttpRequestException e) { failed++; report.Error($"HTTP error {e.Message}: {local}"); }
         }
 
-        var robots = await http.GetStringAsync(webUrl + "/robots.txt");
         var expectedLine = $"Sitemap: {baseUrl}{SitemapPaths.UrlPrefix}{SitemapPaths.IndexFileName}";
-        if (!robots.Contains(expectedLine)) { failed++; report.Error($"robots.txt has no '{expectedLine}'"); }
+        try
+        {
+            var robots = await http.GetStringAsync(webUrl + "/robots.txt");
+            if (!robots.Contains(expectedLine)) { failed++; report.Error($"robots.txt has no '{expectedLine}'"); }
+        }
+        catch (HttpRequestException e) { failed++; report.Error($"HTTP error {e.Message}: {webUrl}/robots.txt"); }
         var total = picks.Count + 1;
         Console.WriteLine($"  HTTP: {total - failed} of {total} requests OK against {webUrl} (index, robots.txt, {picks.Count - 1} product URLs, {Math.Min(n, odd.Count)} with escaped characters)");
     }

@@ -1,3 +1,22 @@
+# docker compose up -d --build
+#   postgres      localhost:5432   database "zenshop" (both shops)
+#   web-zenplus   http://localhost:8180   the ZenPlus website  (ZENSHOP_ZENPLUS_PORT)
+#   web-zenluxe   http://localhost:8181   the ZenLuxe website  (ZENSHOP_ZENLUXE_PORT)
+# If you change a port, pass the same address to the sitemap job: --base-url http://localhost:<port>
+
+x-web: &web
+  build:
+    context: .
+    dockerfile: src/ZenShop.Web/Dockerfile
+  image: zenshop-web
+  depends_on:
+    postgres:
+      condition: service_healthy
+  volumes:
+    # Sitemaps written by the daily job (ZenShop.Sitemaps.XWebSitemap) are served as they are generated.
+    - ./src/ZenShop.Web/wwwroot/sitemaps:/app/wwwroot/sitemaps:ro
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:18
@@ -24,6 +43,27 @@ services:
       interval: 2s
       timeout: 3s
       retries: 30
+
+  web-zenplus:
+    <<: *web
+    container_name: zenshop-web-zenplus
+    environment:
+      ConnectionStrings__ZenShop: "Host=postgres;Port=5432;Database=zenshop;Username=zenshop;Password=zenshop"
+      Shop: ZenPlus
+      # The site's public address: used in canonical tags and robots.txt. The sitemap job uses the same one.
+      Shops__ZenPlus__BaseUrl: "http://localhost:${ZENSHOP_ZENPLUS_PORT:-8180}"
+    ports:
+      - "127.0.0.1:${ZENSHOP_ZENPLUS_PORT:-8180}:8080"
+
+  web-zenluxe:
+    <<: *web
+    container_name: zenshop-web-zenluxe
+    environment:
+      ConnectionStrings__ZenShop: "Host=postgres;Port=5432;Database=zenshop;Username=zenshop;Password=zenshop"
+      Shop: ZenLuxe
+      Shops__ZenLuxe__BaseUrl: "http://localhost:${ZENSHOP_ZENLUXE_PORT:-8181}"
+    ports:
+      - "127.0.0.1:${ZENSHOP_ZENLUXE_PORT:-8181}:8080"
 
 volumes:
   zenshop-pgdata:

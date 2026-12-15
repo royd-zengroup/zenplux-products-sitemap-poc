@@ -1,0 +1,7 @@
+**/bin/
+**/obj/
+.git/
+.vs/
+.idea/
+src/ZenShop.Web/wwwroot/sitemaps/*
+!src/ZenShop.Web/wwwroot/sitemaps/.gitkeep
