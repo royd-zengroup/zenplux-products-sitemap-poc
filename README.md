@@ -2,7 +2,7 @@
 
 Mock data and a minimal website for **ZenLuxe** and **ZenPlus**, used to test XML sitemap generation tools at realistic scale. See [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for the goals.
 
-Tools tested so far: [X.Web.Sitemap](#xwebsitemap).
+Tools tested so far: [X.Web.Sitemap](#xwebsitemap) and [SimpleMvcSitemap.Core](#simplemvcsitemapcore). [Comparison](#comparison).
 
 ## Prerequisites
 
@@ -108,6 +108,8 @@ Override the connection string anywhere with the environment variable `Connectio
 
 ## Sitemap tools
 
+Sitemaps are produced by a **job that runs once a day** and writes static XML files; the web app only serves those files. Nothing is generated per request: with ~3M URLs, per-request generation would query the database on every crawler visit, for data that only changes daily.
+
 Each tool under test gets its own console project, `src/ZenShop.Sitemaps.<Tool>/`, with the same two commands:
 
 ```sh
@@ -132,7 +134,7 @@ Shared pieces:
 - Each file has at most 50,000 URLs and is at most 50 MB.
 - Every `<loc>` is correctly percent-encoded (RFC 3986 path characters only).
 - The URLs decode to exactly the shop's Listed items: none missing, extra or duplicated.
-- Every `<lastmod>` equals `UpdatedAt`, to the second.
+- Every URL has a `<lastmod>`, and it equals `UpdatedAt` to the second.
 - If the web app is running: the index, `robots.txt`, 20 random product URLs and 20 with escaped characters return 200. `--http-samples 0` skips this.
 
 The tools' `appsettings.json` holds the public base URL per shop. It must match `Shops:<shop>:BaseUrl` in ZenShop.Web.
@@ -178,6 +180,56 @@ ZenLuxe (150k URLs, 4 files) takes about 3-4 s in batched mode.
    - `lastmod` is W3C datetime in UTC, truncated to seconds.
    - Files are UTF-8 without a BOM.
    - The index has the right namespace, with harmless extra `xsi`/`xsd` declarations.
+
+### SimpleMvcSitemap.Core
+
+[SimpleMvcSitemap.Core](https://www.nuget.org/packages/SimpleMvcSitemap.Core) 4.4.0, in `src/ZenShop.Sitemaps.SimpleMvcSitemap`.
+
+```sh
+dotnet build -c Release
+alias smvc=src/ZenShop.Sitemaps.SimpleMvcSitemap/bin/Release/net10.0/ZenShop.Sitemaps.SimpleMvcSitemap
+smvc generate --shop zenplus
+smvc verify --shop zenplus
+```
+
+The library is designed to build sitemaps per request inside MVC actions. Its only output is an `ActionResult`, and there is no serializer or file writer. To use it in a daily job, the tool executes each `ActionResult` against a stand-alone `HttpContext` whose response body is a file (`ActionResultFile`). Like the X.Web.Sitemap batched mode, it reads 50,000 Listed items at a time and writes one file per batch.
+
+Results for ZenPlus: 2.93M Listed items, 59 files, 339 MB uncompressed (the XML isn't indented). Generation takes 10 s with ~190 MB peak memory, and `verify` passes. ZenLuxe takes about 2.5 s.
+
+**Findings:**
+
+1. **Built for per-request generation, not files.** File output needs the `ActionResult` workaround and a framework reference to ASP.NET Core in the job.
+   - The paging helper (`DynamicSitemapIndexProvider`) pages an `IQueryable` with `Skip`/`Take`, i.e. OFFSET. It runs a count and an offset query on every request. Not used here.
+   - `app.UseSitemap()` builds sitemaps of controller actions and Razor pages. It isn't relevant for product data.
+2. **No URL escaping**, the same as X.Web.Sitemap. With raw SKUs (`--unescaped`), ZenLuxe got the same 1,296 invalid URLs and 50 wrong ones. Pass URLs that are already escaped.
+3. **`lastmod` follows `DateTime.Kind`:**
+   - UTC is written as `2026-12-14T13:45:07.123Z`, with full fractional seconds.
+   - Local is written with an offset, e.g. `+09:00`.
+   - Unspecified is written with no offset, e.g. `2026-12-14T13:45:07.123`. That isn't a valid W3C datetime when a time is included.
+
+   Npgsql returns UTC for `timestamptz`, so our values are correct. The README's advice to call `ToLocalTime()` refers to an old Google issue with `Z`; UTC with `Z` is valid per the protocol.
+4. **`priority` and `changefreq` are left out unless set.** That's better than X.Web.Sitemap's forced `0.0`.
+5. **No gzip and no incremental updates**, the same as X.Web.Sitemap.
+6. **Other details:**
+   - Output is compact XML with no indentation, so files are about 25% smaller.
+   - Relative URLs are resolved against an `IBaseUrlProvider`.
+   - The package targets net6.0–net8.0, and runs fine on .NET 10.
+
+### Comparison
+
+ZenPlus: 2.93M URLs in 59 files.
+
+| | X.Web.Sitemap 3.0.0 (batched) | SimpleMvcSitemap.Core 4.4.0 |
+|---|---|---|
+| Generation time | 31 s | 10 s |
+| Peak memory | ~370 MB | ~190 MB |
+| Output size | 459 MB (indented) | 339 MB (compact) |
+| Writes files | yes | only through the `ActionResult` workaround |
+| Escapes URLs | no | no |
+| `priority` / `changefreq` | `priority` always written, default 0.0 | left out unless set |
+| `lastmod` | UTC, whole seconds | depends on `DateTime.Kind`, fractional seconds |
+| gzip / incremental | no / no | no / no |
+| `verify` with pre-escaped URLs | passes | passes |
 
 ## Schema changes
 

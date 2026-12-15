@@ -94,16 +94,22 @@ public static partial class SitemapValidator
                 string? loc = null, lastmod = null;
                 using (var u = r.ReadSubtree())
                 {
-                    while (u.Read())
+                    // ReadElementContentAsString already moves to the next node, so only call Read() when nothing was
+                    // consumed; otherwise elements written without whitespace between them would be skipped.
+                    u.Read();
+                    while (!u.EOF)
                     {
-                        if (u.NodeType != XmlNodeType.Element) continue;
-                        switch (u.LocalName)
+                        if (u.NodeType == XmlNodeType.Element && u.Depth == 1 && u.NamespaceURI == Ns)
                         {
-                            case "loc": loc = u.ReadElementContentAsString().Trim(); break;
-                            case "lastmod": lastmod = u.ReadElementContentAsString().Trim(); break;
-                            case "priority": Tally(report.Priorities, u.ReadElementContentAsString().Trim()); break;
-                            case "changefreq": Tally(report.ChangeFreqs, u.ReadElementContentAsString().Trim()); break;
+                            switch (u.LocalName)
+                            {
+                                case "loc": loc = u.ReadElementContentAsString().Trim(); continue;
+                                case "lastmod": lastmod = u.ReadElementContentAsString().Trim(); continue;
+                                case "priority": Tally(report.Priorities, u.ReadElementContentAsString().Trim()); continue;
+                                case "changefreq": Tally(report.ChangeFreqs, u.ReadElementContentAsString().Trim()); continue;
+                            }
                         }
+                        u.Read();
                     }
                 }
                 report.Found++;
@@ -153,7 +159,13 @@ public static partial class SitemapValidator
         {
             report.Unexpected++; report.Error($"not a Listed item (sold, gone or mis-escaped): {loc}"); return;
         }
-        if (lastmod is null) { report.LastModMissing++; return; }
+        if (lastmod is null)
+        {
+            // Optional in the protocol, but required here: UpdatedAt is what tells crawlers an item changed.
+            report.LastModMissing++;
+            if (report.LastModMissing <= 5) report.Error($"no <lastmod>: {loc}");
+            return;
+        }
         if (!DateTimeOffset.TryParse(lastmod, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var lm)
             || Math.Abs((lm.UtcDateTime - updatedAt).TotalSeconds) >= 1)
         {
