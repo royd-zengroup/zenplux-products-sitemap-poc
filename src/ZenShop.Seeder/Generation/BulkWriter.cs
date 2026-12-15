@@ -28,9 +28,10 @@ public static class BulkWriter
                     imp.Write(r.Title, NpgsqlDbType.Varchar);
                     imp.Write(r.Price, NpgsqlDbType.Numeric);
                     imp.Write((short)r.Status, NpgsqlDbType.Smallint);
-                    imp.Write(r.ListedAt, NpgsqlDbType.TimestampTz);
-                    imp.Write(r.UpdatedAt, NpgsqlDbType.TimestampTz);
-                    if (r.ClosedAt is { } c) imp.Write(c, NpgsqlDbType.TimestampTz); else imp.WriteNull();
+                    // JST wall clock in timestamp without time zone columns.
+                    imp.Write(r.ListedAt, NpgsqlDbType.Timestamp);
+                    imp.Write(r.UpdatedAt, NpgsqlDbType.Timestamp);
+                    if (r.ClosedAt is { } c) imp.Write(c, NpgsqlDbType.Timestamp); else imp.WriteNull();
                 }
                 imp.Complete();
             }

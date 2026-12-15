@@ -7,6 +7,7 @@ namespace ZenShop.Data.Entities;
 public class ShopState
 {
     public Shop Shop { get; set; }
+    /// <summary>JST wall clock (no zone).</summary>
     public DateTime SimulatedNow { get; set; }
     public long NextSkuNumber { get; set; }
     public int SimulatedDays { get; set; }

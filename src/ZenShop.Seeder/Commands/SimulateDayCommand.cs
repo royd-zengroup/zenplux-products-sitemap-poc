@@ -1,13 +1,15 @@
 using System.Diagnostics;
 using Npgsql;
+using ZenShop.Data;
 using ZenShop.Data.Entities;
 using ZenShop.Seeder.Generation;
 
 namespace ZenShop.Seeder.Commands;
 
 /// <summary>
-/// Moves the shop's simulated clock forward one day at a time. Every change made for a day gets an
-/// UpdatedAt inside that day, (previous now, new now], so incremental sitemap regeneration can pick it up.
+/// Moves the shop's simulated clock forward one day at a time (JST midnight to JST midnight after a default seed).
+/// Every change made for a day gets an UpdatedAt inside that day, (previous now, new now], so incremental sitemap
+/// regeneration can pick it up. All timestamps are JST wall clock.
 /// </summary>
 internal static class SimulateDayCommand
 {
@@ -78,7 +80,7 @@ internal static class SimulateDayCommand
                 """, [.. p, ("next", nextSku + toAdd)]);
             await tx.CommitAsync();
 
-            Console.WriteLine($"{shop} day {dayNo} ({prev:yyyy-MM-dd} -> {now:yyyy-MM-dd HH:mm}): " +
+            Console.WriteLine($"{shop} day {dayNo} ({Jst.Format(prev)} -> {Jst.Format(now)}): " +
                               $"added {toAdd:N0}, sold {sold:N0}, expired {expired:N0}, delisted {delisted:N0}, price changes {updated:N0}  [{sw.Elapsed.TotalSeconds:F1}s]");
             tAdded += toAdd; tSold += sold; tExpired += expired; tDelisted += delisted; tUpdated += updated;
         }

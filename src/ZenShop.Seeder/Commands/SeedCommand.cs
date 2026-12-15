@@ -1,6 +1,6 @@
 using System.Diagnostics;
-using System.Globalization;
 using Npgsql;
+using ZenShop.Data;
 using ZenShop.Data.Entities;
 using ZenShop.Seeder.Generation;
 
@@ -12,12 +12,11 @@ internal static class SeedCommand
     {
         var (shop, s) = cli.RequireShop();
         var seed = cli.SeedSettings();
-        var now = seed.Now is { } n
-            ? DateTime.Parse(n, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal)
-            : DateTime.UtcNow.Date;
+        // JST wall clock. --now without an offset is taken as JST; default is today 00:00 JST.
+        var now = seed.Now is { } n ? Jst.Parse(n) : Jst.Today();
 
         Console.WriteLine($"Seeding {shop}: {s.Items:N0} items, {s.Sellers:N0} sellers (IDs {s.FirstSellerId}..{s.FirstSellerId + s.Sellers - 1}), " +
-                          $"random seed {s.RandomSeed}, odd SKU rate {seed.OddSkuRate:P1}, now {now:u}");
+                          $"random seed {s.RandomSeed}, odd SKU rate {seed.OddSkuRate:P1}, now {Jst.Format(now)}");
         var total = Stopwatch.StartNew();
 
         await MigrateCommand.RunAsync(cli.ConnectionString);

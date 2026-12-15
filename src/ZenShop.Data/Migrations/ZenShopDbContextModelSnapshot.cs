@@ -32,11 +32,11 @@ namespace ZenShop.Data.Migrations
                     NpgsqlPropertyBuilderExtensions.UseIdentityAlwaysColumn(b.Property<long>("Id"));
 
                     b.Property<DateTime?>("ClosedAt")
-                        .HasColumnType("timestamp with time zone")
+                        .HasColumnType("timestamp without time zone")
                         .HasColumnName("closed_at");
 
                     b.Property<DateTime>("ListedAt")
-                        .HasColumnType("timestamp with time zone")
+                        .HasColumnType("timestamp without time zone")
                         .HasColumnName("listed_at");
 
                     b.Property<decimal>("Price")
@@ -65,7 +65,7 @@ namespace ZenShop.Data.Migrations
                         .HasColumnName("title");
 
                     b.Property<DateTime>("UpdatedAt")
-                        .HasColumnType("timestamp with time zone")
+                        .HasColumnType("timestamp without time zone")
                         .HasColumnName("updated_at");
 
                     b.HasKey("Id")
@@ -130,7 +130,7 @@ namespace ZenShop.Data.Migrations
                         .HasColumnName("simulated_days");
 
                     b.Property<DateTime>("SimulatedNow")
-                        .HasColumnType("timestamp with time zone")
+                        .HasColumnType("timestamp without time zone")
                         .HasColumnName("simulated_now");
 
                     b.HasKey("Shop")

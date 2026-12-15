@@ -4,6 +4,7 @@ using ZenShop.Data.Entities;
 
 namespace ZenShop.Data.Queries;
 
+/// <param name="UpdatedAt">JST wall clock (Kind Unspecified); see <see cref="Jst"/>.</param>
 public readonly record struct ListedItem(long Id, int SellerId, string Sku, DateTime UpdatedAt);
 
 /// <summary>

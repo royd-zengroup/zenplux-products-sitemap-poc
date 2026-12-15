@@ -15,8 +15,8 @@ using ZenShop.Sitemaps.SimpleMvcSitemap;
 //   Not used: we stream keyset batches from the database instead, one batch per file.
 // - <loc> is written as given, only XML-escaped: we must pass URLs that are already percent-encoded.
 //   --unescaped passes raw SKUs instead, to show what happens otherwise (verify then fails).
-// - lastmod is written from DateTime.Kind: UTC → "...Z", Local → "+09:00", Unspecified → no offset (invalid).
-//   Npgsql returns UTC for timestamptz, so our values are fine.
+// - lastmod is written from DateTime.Kind: UTC → "...Z", Local → the process offset, Unspecified → no offset.
+//   Our timestamps are JST wall clock and lastmod must be +09:00, so we pass Local and require a JST process.
 // - priority and changefreq are left out unless set. No gzip, no incremental updates.
 
 const string Tool = "SimpleMvcSitemap.Core";
@@ -32,7 +32,7 @@ try
         case "verify":
             Console.WriteLine($"Verifying {ctx.Shop} sitemaps in {SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop)}");
             var report = await SitemapValidator.ValidateAsync(ctx.ConnectionString, ctx.Shop,
-                SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop), ctx.BaseUrl, ctx.WebUrl, ctx.GetInt("http-samples") ?? 20);
+                SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop), ctx.BaseUrl, ctx.WebUrl, ctx.GetInt("http-samples") ?? 20, SitemapTime.LastmodOffset);
             SitemapValidator.Print(report);
             return report.Ok ? 0 : 1;
         default:
@@ -65,6 +65,7 @@ static async Task GenerateAsync(ToolContext ctx)
     var shop = ctx.Shop;
     var baseUrl = ctx.BaseUrl.TrimEnd('/');
     var unescaped = ctx.Get("unescaped") is not null;
+    SitemapTime.RequireJstProcess();
     Console.WriteLine($"{Tool}: generating {shop} sitemaps{(unescaped ? " (UNESCAPED URLs)" : "")} for {baseUrl}");
 
     var stats = new RunStats();
@@ -82,11 +83,11 @@ static async Task GenerateAsync(ToolContext ctx)
             var nodes = batch.Select(i => new SitemapNode(unescaped
                     ? $"{baseUrl}{ProductUrl.PathPrefix}{i.SellerId}:{i.Sku}"
                     : ProductUrl.Absolute(baseUrl, i.SellerId, i.Sku))
-                { LastModificationDate = i.UpdatedAt }).ToList();
+                { LastModificationDate = SitemapTime.ForLibrary(i.UpdatedAt) }).ToList();
 
             var name = $"sitemap-{indexNodes.Count + 1}.xml";
             await ActionResultFile.WriteAsync(provider.CreateSitemap(new SitemapModel(nodes)), Path.Combine(publisher.StagingFolder, name));
-            indexNodes.Add(new SitemapIndexNode(SitemapPaths.PublicUrl(baseUrl, name)) { LastModificationDate = batch.Max(i => i.UpdatedAt) });
+            indexNodes.Add(new SitemapIndexNode(SitemapPaths.PublicUrl(baseUrl, name)) { LastModificationDate = SitemapTime.ForLibrary(batch.Max(i => i.UpdatedAt)) });
             urls += batch.Count;
             Console.Write($"\r  {indexNodes.Count} files, {urls:N0} URLs, {stats.Elapsed.TotalSeconds:F1}s   ");
         }

@@ -14,6 +14,9 @@ using ZenShop.Sitemaps.Common;
 // - Url.Priority is a non-nullable double defaulting to 0.0 and is always written: we set the protocol default 0.5.
 // - SitemapGenerator splits at 5,000 URLs by default: we raise it to the protocol maximum of 50,000.
 // - No gzip and no incremental updates: every run regenerates everything.
+// - lastmod: a UTC DateTime is written as +00:00; any other DateTime with the offset of the process time zone.
+//   An explicit offset is impossible (setting Url.LastMod is parsed back to a local DateTime). Our timestamps are
+//   JST wall clock and lastmod must be +09:00, so the job refuses to run unless the process time zone is JST.
 
 const string Tool = "X.Web.Sitemap";
 const double Priority = 0.5;
@@ -29,7 +32,7 @@ try
         case "verify":
             Console.WriteLine($"Verifying {ctx.Shop} sitemaps in {SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop)}");
             var report = await SitemapValidator.ValidateAsync(ctx.ConnectionString, ctx.Shop,
-                SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop), ctx.BaseUrl, ctx.WebUrl, ctx.GetInt("http-samples") ?? 20);
+                SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop), ctx.BaseUrl, ctx.WebUrl, ctx.GetInt("http-samples") ?? 20, SitemapTime.LastmodOffset);
             SitemapValidator.Print(report);
             return report.Ok ? 0 : 1;
         default:
@@ -65,6 +68,7 @@ static async Task GenerateAsync(ToolContext ctx)
     var baseUrl = ctx.BaseUrl.TrimEnd('/');
     var mode = ctx.Get("mode") ?? "batched";
     var unescaped = ctx.Get("unescaped") is not null;
+    SitemapTime.RequireJstProcess();
     Console.WriteLine($"{Tool}: generating {shop} sitemaps ({mode} mode{(unescaped ? ", UNESCAPED URLs" : "")}) for {baseUrl}");
 
     var stats = new RunStats();
@@ -74,7 +78,7 @@ static async Task GenerateAsync(ToolContext ctx)
     Url ToUrl(ListedItem i) => new()
     {
         Location = unescaped ? $"{baseUrl}{ProductUrl.PathPrefix}{i.SellerId}:{i.Sku}" : ProductUrl.Absolute(baseUrl, i.SellerId, i.Sku),
-        TimeStamp = i.UpdatedAt,
+        TimeStamp = SitemapTime.ForLibrary(i.UpdatedAt), // JST wall clock → written as +09:00
         Priority = Priority,
     };
 
@@ -89,7 +93,7 @@ static async Task GenerateAsync(ToolContext ctx)
             {
                 var name = $"sitemap-{sitemaps.Count + 1}.xml";
                 await new Sitemap(batch.Select(ToUrl)).SaveAsync(Path.Combine(publisher.StagingFolder, name));
-                sitemaps.Add(new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, name)), batch.Max(i => i.UpdatedAt)));
+                sitemaps.Add(new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, name)), SitemapTime.ForLibrary(batch.Max(i => i.UpdatedAt))));
                 urls += batch.Count;
                 Console.Write($"\r  {sitemaps.Count} files, {urls:N0} URLs, {stats.Elapsed.TotalSeconds:F1}s   ");
             }
@@ -102,7 +106,7 @@ static async Task GenerateAsync(ToolContext ctx)
                 .SelectMany(b => b).Select(i => { urls++; return ToUrl(i); });
             var generator = new SitemapGenerator { MaxNumberOfUrlsPerSitemap = SitemapPaths.MaxUrlsPerFile };
             var files = generator.GenerateSitemaps(all, publisher.StagingFolder, "sitemap");
-            var now = DateTime.UtcNow;
+            var now = SitemapTime.ForLibrary(Jst.Now());
             sitemaps.AddRange(files.Select(f => new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, f.Name)), now)));
         }
         else throw new ArgumentException($"Unknown --mode '{mode}'. Use batched or generator.");

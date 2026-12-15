@@ -12,6 +12,7 @@ This project builds **only the mock data and a minimal website** for those tests
 
 - Most items are **one-offs**: listed, many are then sold or expired within about 2 weeks. Many also stay around longer. The catalogue churns constantly.
 - Every item has a **unique SKU**.
+- **All timestamps are JST (UTC+09:00)**, including ones stored or written without an offset. The company is Japan-based. The database stores JST wall-clock values without a zone.
 - Product URL format: `/product/p/{sellerId}:{sku}`, e.g. `https://zenplus.example/product/p/10482:AB12-XK9-0031`.
 - Scale:
   - **ZenLuxe: ~200,000 items**
@@ -59,9 +60,9 @@ Use roughly 2,000 ZenLuxe sellers and 20,000 ZenPlus sellers, with a skewed dist
 | Title | varchar(200) | Simple, e.g. "Item AB12-XK9-0031" |
 | Price | numeric(18,2) | Random but plausible |
 | Status | smallint | `Listed`, `Sold`, `Expired`, `Delisted` |
-| ListedAt | timestamptz (UTC) | |
-| UpdatedAt | timestamptz (UTC) | ≥ ListedAt; becomes the sitemap `<lastmod>` |
-| ClosedAt | timestamptz (UTC), nullable | Set when sold, expired or delisted |
+| ListedAt | timestamp (JST, no zone) | |
+| UpdatedAt | timestamp (JST, no zone) | ≥ ListedAt; becomes the sitemap `<lastmod>`, written as `+09:00` |
+| ClosedAt | timestamp (JST, no zone), nullable | Set when sold, expired or delisted |
 
 **Indexes:** unique on `Sku`; `(Status, Id)` for keyset reads of listed items; `(Status, ListedAt)` for date-partitioned sitemaps; `UpdatedAt`.
 

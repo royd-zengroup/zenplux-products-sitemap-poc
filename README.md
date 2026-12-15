@@ -2,7 +2,9 @@
 
 Mock data and a minimal website for **ZenLuxe** and **ZenPlus**, used to test XML sitemap generation tools at realistic scale. See [PROJECT_DESCRIPTION.md](PROJECT_DESCRIPTION.md) for the goals.
 
-Tools tested so far: [X.Web.Sitemap](#xwebsitemap) and [SimpleMvcSitemap.Core](#simplemvcsitemapcore). [Comparison](#comparison).
+Tools tested: [X.Web.Sitemap](#xwebsitemap) (**chosen**) and [SimpleMvcSitemap.Core](#simplemvcsitemapcore). See the [comparison](#comparison).
+
+**All timestamps are JST (UTC+09:00)**, including ones stored or written without an offset; see [Timestamps](#timestamps).
 
 ## Prerequisites
 
@@ -44,6 +46,16 @@ There is **one database** (`zenshop`) holding both shops, as in production. Each
 
 Because the shop flag lives on `seller`, "all Listed items of a shop" is a join. See `ListedItemReader` below.
 
+### Timestamps
+
+All timestamps are **JST wall-clock values without a zone**, as in production: `listed_at`, `updated_at`, `closed_at` and `shop_state.simulated_now` are `timestamp without time zone` columns, and .NET reads them as `DateTimeKind.Unspecified`. `ZenShop.Data.Jst` holds the conversions. JST has no daylight saving time, so a fixed +09:00 offset is exact.
+
+Rules for code that touches time:
+
+- Never use the machine's time zone, `DateTime.Now` or `DateTime.UtcNow` for business times. Use `Jst.Now()` and `Jst.Today()`.
+- A timestamp written without an offset is JST (`Jst.Parse`).
+- Days run from JST midnight to JST midnight.
+
 ### SKUs
 
 SKUs look like `AB12-XK9-0031` and are unique by construction: a bijective mix of (shop, sequence number), so no lookups are needed.
@@ -67,7 +79,7 @@ About **1%** have characters that need URL escaping: space, `& # / + % ? '`, and
 - The status mix is about 75% Listed, 17% Sold, 6% Expired, 2% Delisted. Expired items are always older than 14 days, and about 90% of items older than 14 days are closed.
 - `updated_at` equals `listed_at`, except for closed items (set to `closed_at`) and 10% of listed items, which had a later price change.
 - Items per seller follow a Zipf-like curve. In ZenPlus the median seller has about 60 items and the biggest about 230k.
-- "Now" defaults to today 00:00 UTC. Pin it with `--now 2026-12-01T00:00:00Z` to get identical timestamps across days.
+- "Now" defaults to today 00:00 JST. Pin it with `--now 2026-12-01T00:00:00` (no offset means JST) to get identical timestamps across days.
 
 ### Churn simulation
 
@@ -134,7 +146,7 @@ Shared pieces:
 - Each file has at most 50,000 URLs and is at most 50 MB.
 - Every `<loc>` is correctly percent-encoded (RFC 3986 path characters only).
 - The URLs decode to exactly the shop's Listed items: none missing, extra or duplicated.
-- Every URL has a `<lastmod>`, and it equals `UpdatedAt` to the second.
+- Every URL has a `<lastmod>`. It equals `UpdatedAt` (JST) to the second and is written with the `+09:00` offset.
 - If the web app is running: the index, `robots.txt`, 20 random product URLs and 20 with escaped characters return 200. `--http-samples 0` skips this.
 
 The tools' `appsettings.json` holds the public base URL per shop. It must match `Shops:<shop>:BaseUrl` in ZenShop.Web.
@@ -145,11 +157,17 @@ The tools' `appsettings.json` holds the public base URL per shop. It must match 
 
 ```sh
 dotnet build -c Release
-alias xws=src/ZenShop.Sitemaps.XWebSitemap/bin/Release/net10.0/ZenShop.Sitemaps.XWebSitemap
+alias xws='TZ=Asia/Tokyo src/ZenShop.Sitemaps.XWebSitemap/bin/Release/net10.0/ZenShop.Sitemaps.XWebSitemap'
 xws generate --shop zenplus                    # batched mode (default)
 xws generate --shop zenplus --mode generator   # the library's SitemapGenerator over all URLs
 xws verify --shop zenplus
 ```
+
+**The job must run in the JST time zone.** X.Web.Sitemap writes `lastmod` with the process's time zone offset, and it can't be given an explicit offset (see finding 6).
+
+- If the process isn't in JST, `generate` stops before writing anything and explains how to fix it.
+- On Linux, macOS and in containers, set `TZ=Asia/Tokyo`. On Windows, set the server to Tokyo Standard Time.
+- `dotnet run` sets `TZ` from `Properties/launchSettings.json`.
 
 Modes:
 
@@ -176,8 +194,20 @@ ZenLuxe (150k URLs, 4 files) takes about 3-4 s in batched mode.
 3. **Default split of 5,000 URLs per file**, not the protocol's 50,000. Set `SitemapGenerator.MaxNumberOfUrlsPerSitemap`. Note that `Sitemap.Save` doesn't split.
 4. **`SitemapGenerator` holds the full list in memory.** It took about 2 GB for 3M URLs. Building one `Sitemap` per batch avoids that.
 5. **No gzip and no incremental updates.** Every run regenerates all files. 459 MB uncompressed for ZenPlus is large to write daily. Gzip would need our own post-processing step.
-6. **Correct details:**
-   - `lastmod` is W3C datetime in UTC, truncated to seconds.
+6. **`lastmod` uses the process time zone.** A UTC `DateTime` is written as `+00:00`. Any other `DateTime` (Local or Unspecified) is written with the offset of the process's local time zone.
+
+   There's no way to pass an explicit offset. `Url.LastMod` has a public setter, but the value is parsed back into a local `DateTime` and re-formatted.
+
+   For our data this is a real risk. The database holds JST times without a zone, so a job on a UTC server would write `09:30+00:00` for 09:30 JST. Every `lastmod` would be 9 hours late, with no error.
+
+   The tool:
+   - passes JST values as `DateTimeKind.Local`;
+   - refuses to run unless the process is in JST (`SitemapTime.RequireJstProcess`);
+   - has its `verify` check that every `lastmod` is `+09:00` and the right moment.
+
+   Tested: under `TZ=UTC`, `generate` exits with an error and leaves the published files untouched. Sitemaps relabelled to `+00:00` fail `verify`.
+7. **Correct details:**
+   - `lastmod` is a W3C datetime, truncated to seconds.
    - Files are UTF-8 without a BOM.
    - The index has the right namespace, with harmless extra `xsi`/`xsd` declarations.
 
@@ -204,10 +234,10 @@ Results for ZenPlus: 2.93M Listed items, 59 files, 339 MB uncompressed (the XML 
 2. **No URL escaping**, the same as X.Web.Sitemap. With raw SKUs (`--unescaped`), ZenLuxe got the same 1,296 invalid URLs and 50 wrong ones. Pass URLs that are already escaped.
 3. **`lastmod` follows `DateTime.Kind`:**
    - UTC is written as `2026-12-14T13:45:07.123Z`, with full fractional seconds.
-   - Local is written with an offset, e.g. `+09:00`.
-   - Unspecified is written with no offset, e.g. `2026-12-14T13:45:07.123`. That isn't a valid W3C datetime when a time is included.
+   - Local is written with the process time zone's offset, e.g. `+09:00`.
+   - Unspecified is written with no offset, e.g. `2026-12-14T13:45:07.123`. That's what our database values are. A time without an offset isn't a valid W3C datetime.
 
-   Npgsql returns UTC for `timestamptz`, so our values are correct. The README's advice to call `ToLocalTime()` refers to an old Google issue with `Z`; UTC with `Z` is valid per the protocol.
+   So it has the same process-time-zone requirement as X.Web.Sitemap: the tool passes Local and refuses to run outside JST. The library's README advises calling `ToLocalTime()`, citing an old Google issue with `Z`; UTC with `Z` is valid per the protocol.
 4. **`priority` and `changefreq` are left out unless set.** That's better than X.Web.Sitemap's forced `0.0`.
 5. **No gzip and no incremental updates**, the same as X.Web.Sitemap.
 6. **Other details:**
@@ -227,7 +257,8 @@ ZenPlus: 2.93M URLs in 59 files.
 | Writes files | yes | only through the `ActionResult` workaround |
 | Escapes URLs | no | no |
 | `priority` / `changefreq` | `priority` always written, default 0.0 | left out unless set |
-| `lastmod` | UTC, whole seconds | depends on `DateTime.Kind`, fractional seconds |
+| `lastmod` | process time zone offset, whole seconds; no explicit offset possible | depends on `DateTime.Kind`, fractional seconds; Unspecified gives no offset |
+| JST `+09:00` output | only with the process in JST | only with the process in JST |
 | gzip / incremental | no / no | no / no |
 | `verify` with pre-escaped URLs | passes | passes |
 

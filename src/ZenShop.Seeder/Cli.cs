@@ -86,7 +86,7 @@ public sealed class Cli
         Options:
           --shop zenluxe|zenplus     Which shop to work on.
           --connection <cs>          Npgsql connection string (default: appsettings.json / ConnectionStrings__ZenShop).
-          seed:          --items N  --sellers N  --seed N  --odd-sku-rate 0.01  --batch-size N  --now 2026-12-01T00:00:00Z
+          seed:          --items N  --sellers N  --seed N  --odd-sku-rate 0.01  --batch-size N  --now 2026-12-01T00:00:00 (JST)
           simulate-day:  --days N  --new-item-rate R  --sell-rate R  --delist-rate R  --price-change-rate R
           read-listed:   --batch-size N
           verify-web:    --base-url http://localhost:5102  --samples N

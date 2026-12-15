@@ -32,7 +32,7 @@ public sealed class SeedSettings
     public double PriceChangeRate { get; set; } = 0.1;
     public int ExpireAfterDays { get; set; } = 14;
     public int BatchSize { get; set; } = 50_000;
-    /// <summary>Optional fixed "now" (ISO 8601, UTC). Default: today 00:00 UTC.</summary>
+    /// <summary>Optional fixed "now" (ISO 8601; without an offset it is JST). Default: today 00:00 JST.</summary>
     public string? Now { get; set; }
 }
 

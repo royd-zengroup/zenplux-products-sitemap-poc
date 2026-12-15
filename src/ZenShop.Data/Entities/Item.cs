@@ -15,12 +15,12 @@ public class Item
     public decimal Price { get; set; }
     public ItemStatus Status { get; set; }
 
-    /// <summary>UTC.</summary>
+    /// <summary>JST wall clock (no zone).</summary>
     public DateTime ListedAt { get; set; }
 
-    /// <summary>UTC, &gt;= ListedAt. Becomes the sitemap &lt;lastmod&gt;.</summary>
+    /// <summary>JST wall clock (no zone), &gt;= ListedAt. Becomes the sitemap &lt;lastmod&gt;.</summary>
     public DateTime UpdatedAt { get; set; }
 
-    /// <summary>UTC. Set when sold, expired or delisted.</summary>
+    /// <summary>JST wall clock (no zone). Set when sold, expired or delisted.</summary>
     public DateTime? ClosedAt { get; set; }
 }

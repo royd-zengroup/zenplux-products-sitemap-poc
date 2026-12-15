@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Xml;
 using Npgsql;
@@ -12,7 +11,8 @@ namespace ZenShop.Sitemaps.Common;
 /// <summary>
 /// Checks a shop's published sitemaps against the database, the same way for every tool:
 /// protocol limits, URL escaping, exactly the Listed items (no missing, extra or duplicate URLs),
-/// lastmod = UpdatedAt, and optionally that a sample of URLs resolves on the running web app.
+/// lastmod = UpdatedAt (JST) written with the required offset, and optionally that a sample of URLs resolves
+/// on the running web app.
 /// </summary>
 public static partial class SitemapValidator
 {
@@ -25,17 +25,19 @@ public static partial class SitemapValidator
 
     public sealed class Report
     {
-        public long Expected, Found, Duplicates, Unexpected, BadEscaping, LastModMismatch, LastModMissing, Missing;
+        public long Expected, Found, Duplicates, Unexpected, BadEscaping, LastModMismatch, LastModMissing, WrongOffset, Missing;
         public int Files, MaxUrlsInFile; public long MaxFileBytes;
         public readonly List<string> Errors = [];
         public readonly List<string> Samples = [];
-        public readonly SortedDictionary<string, long> Priorities = new(), ChangeFreqs = new();
+        public readonly SortedDictionary<string, long> Priorities = new(), ChangeFreqs = new(), Offsets = new();
         public bool Ok => Errors.Count == 0;
         public void Error(string msg) { if (Errors.Count < 200) Errors.Add(msg); }
         public void Sample(string msg) { if (Samples.Count < 20) Samples.Add(msg); }
     }
 
-    public static async Task<Report> ValidateAsync(string connectionString, Shop shop, string folder, string baseUrl, string? webUrl, int httpSamples)
+    /// <param name="requiredOffset">Zone every lastmod must be written in, e.g. "+09:00"; null accepts any.</param>
+    public static async Task<Report> ValidateAsync(string connectionString, Shop shop, string folder, string baseUrl, string? webUrl,
+                                                   int httpSamples, string? requiredOffset)
     {
         var sw = Stopwatch.StartNew();
         var report = new Report();
@@ -114,7 +116,7 @@ public static partial class SitemapValidator
                 }
                 report.Found++;
                 if (loc is null) { report.Error($"{Path.GetFileName(file)}: <url> without <loc>"); continue; }
-                CheckLoc(report, loc, lastmod, productPrefix, expected, seen);
+                CheckLoc(report, loc, lastmod, productPrefix, expected, seen, requiredOffset);
                 if (allLocs.Count < 1_000_000) allLocs.Add(loc);
                 if (oddLocs.Count < 10_000 && loc.Contains('%')) oddLocs.Add(loc);
             }
@@ -138,7 +140,7 @@ public static partial class SitemapValidator
     }
 
     private static void CheckLoc(Report report, string loc, string? lastmod, string productPrefix,
-                                 Dictionary<string, DateTime> expected, HashSet<string> seen)
+                                 Dictionary<string, DateTime> expected, HashSet<string> seen, string? requiredOffset)
     {
         if (!loc.StartsWith(productPrefix, StringComparison.Ordinal))
         {
@@ -166,11 +168,22 @@ public static partial class SitemapValidator
             if (report.LastModMissing <= 5) report.Error($"no <lastmod>: {loc}");
             return;
         }
-        if (!DateTimeOffset.TryParse(lastmod, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var lm)
-            || Math.Abs((lm.UtcDateTime - updatedAt).TotalSeconds) >= 1)
+        // updatedAt is JST wall clock. A lastmod without an offset is also taken as JST (company convention),
+        // but is still reported when an offset is required.
+        var offset = OffsetOf(lastmod);
+        Tally(report.Offsets, offset);
+        if (requiredOffset is not null && offset != requiredOffset)
+        {
+            report.WrongOffset++;
+            if (report.WrongOffset <= 5) report.Error($"lastmod {lastmod} is not written in {requiredOffset} for {loc}");
+        }
+        DateTime lastmodJst;
+        try { lastmodJst = Jst.Parse(lastmod); }
+        catch (FormatException) { lastmodJst = DateTime.MinValue; }
+        if (Math.Abs((lastmodJst - updatedAt).TotalSeconds) >= 1)
         {
             report.LastModMismatch++;
-            if (report.LastModMismatch <= 5) report.Error($"lastmod {lastmod} != UpdatedAt {updatedAt:O} for {loc}");
+            if (report.LastModMismatch <= 5) report.Error($"lastmod {lastmod} != UpdatedAt {updatedAt:yyyy-MM-ddTHH:mm:ss.FFFFFF} JST for {loc}");
         }
     }
 
@@ -204,10 +217,20 @@ public static partial class SitemapValidator
 
     private static void Tally(SortedDictionary<string, long> d, string v) => d[v] = d.GetValueOrDefault(v) + 1;
 
+    /// <summary>"Z", "+09:00", ... or "(none)" for a W3C timestamp; "(date only)" for a plain date.</summary>
+    private static string OffsetOf(string lastmod)
+    {
+        var v = lastmod.Trim();
+        if (!v.Contains('T')) return "(date only)";
+        if (v.EndsWith('Z') || v.EndsWith('z')) return "Z";
+        return Jst.HasOffset(v) && v.Length >= 6 ? v[^6..] : "(none)";
+    }
+
     public static void Print(Report r)
     {
         Console.WriteLine($"  expected {r.Expected:N0}, found {r.Found:N0}, missing {r.Missing:N0}, unexpected {r.Unexpected:N0}, duplicates {r.Duplicates:N0}, " +
-                          $"bad escaping {r.BadEscaping:N0}, lastmod mismatches {r.LastModMismatch:N0}, without lastmod {r.LastModMissing:N0}");
+                          $"bad escaping {r.BadEscaping:N0}, lastmod mismatches {r.LastModMismatch:N0}, without lastmod {r.LastModMissing:N0}, wrong offset {r.WrongOffset:N0}");
+        if (r.Offsets.Count > 0) Console.WriteLine($"  lastmod offsets: {string.Join(", ", r.Offsets.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
         Console.WriteLine($"  {r.Files} files, max {r.MaxUrlsInFile:N0} URLs and {r.MaxFileBytes / 1024.0 / 1024:N1} MB per file");
         if (r.Priorities.Count > 0) Console.WriteLine($"  <priority> values: {string.Join(", ", r.Priorities.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
         if (r.ChangeFreqs.Count > 0) Console.WriteLine($"  <changefreq> values: {string.Join(", ", r.ChangeFreqs.Select(p => $"{p.Key} ×{p.Value:N0}"))}");

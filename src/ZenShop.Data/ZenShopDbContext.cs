@@ -5,6 +5,8 @@ namespace ZenShop.Data;
 
 public class ZenShopDbContext(DbContextOptions<ZenShopDbContext> options) : DbContext(options)
 {
+    private const string JstTimestamp = "timestamp without time zone";
+
     public DbSet<Seller> Sellers => Set<Seller>();
     public DbSet<Item> Items => Set<Item>();
     public DbSet<ShopState> ShopStates => Set<ShopState>();
@@ -33,12 +35,18 @@ public class ZenShopDbContext(DbContextOptions<ZenShopDbContext> options) : DbCo
             e.HasIndex(x => new { x.Status, x.ListedAt }); // date-partitioned sitemaps
             e.HasIndex(x => x.UpdatedAt);
             // SellerId index is created by convention for the FK.
+
+            // JST wall-clock values without a zone, as in production (see Jst).
+            e.Property(x => x.ListedAt).HasColumnType(JstTimestamp);
+            e.Property(x => x.UpdatedAt).HasColumnType(JstTimestamp);
+            e.Property(x => x.ClosedAt).HasColumnType(JstTimestamp);
         });
 
         b.Entity<ShopState>(e =>
         {
             e.ToTable("shop_state");
             e.HasKey(x => x.Shop);
+            e.Property(x => x.SimulatedNow).HasColumnType(JstTimestamp);
         });
     }
 }

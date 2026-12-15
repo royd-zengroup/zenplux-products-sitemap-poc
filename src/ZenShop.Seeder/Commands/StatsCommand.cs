@@ -1,4 +1,5 @@
 using Npgsql;
+using ZenShop.Data;
 using ZenShop.Data.Entities;
 
 namespace ZenShop.Seeder.Commands;
@@ -15,7 +16,7 @@ internal static class StatsCommand
             Db.PrintCounts(shop, await Db.CountsByStatusAsync(conn, shop));
             await using var cmd = Db.Command(conn, "SELECT simulated_now, simulated_days FROM shop_state WHERE shop = @shop", ("shop", (short)shop));
             await using var r = await cmd.ExecuteReaderAsync();
-            if (await r.ReadAsync()) Console.WriteLine($"  simulated now {r.GetDateTime(0):u} after {r.GetInt32(1)} simulated day(s)");
+            if (await r.ReadAsync()) Console.WriteLine($"  simulated now {Jst.Format(r.GetDateTime(0))} after {r.GetInt32(1)} simulated day(s)");
         }
     }
 }
