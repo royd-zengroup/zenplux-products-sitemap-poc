@@ -42,8 +42,12 @@ try
             return 0;
         case "verify":
             Console.WriteLine($"Verifying {ctx.Shop} sitemaps in {SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop)}");
+            // The format comes from the last daily run (localized needs the extra checks).
+            var published = SitemapState.Load(ctx.OutputRoot, ctx.Shop);
+            var localizedImages = published is { Format: "localized" } ? published.ImageBaseUrl : null;
             var report = await SitemapValidator.ValidateAsync(ctx.ConnectionString, ctx.Shop,
-                SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop), ctx.BaseUrl, ctx.WebUrl, ctx.GetInt("http-samples") ?? 20, SitemapTime.LastmodOffset);
+                SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop), ctx.BaseUrl, ctx.WebUrl, ctx.GetInt("http-samples") ?? 20, SitemapTime.LastmodOffset,
+                localizedImages);
             SitemapValidator.Print(report);
             return report.Ok ? 0 : 1;
         default:
@@ -59,6 +63,11 @@ try
                 Options:
                   --layout daily|id         daily (default): files per JST listing day (parts of up to 50k), stable membership.
                                             id: consecutive 50k chunks of Listed items in Id order (baseline).
+                  --format basic|localized  basic (default): one <url> per product at /product/p/..., written by X.Web.Sitemap.
+                                            localized: the live sites' format, one <url> per product and language
+                                            (/en/, /hk/) with hreflang alternates and the main image (daily layout only).
+                  --image-base-url URL      localized: image host prefix (default: ImageBaseUrl in appsettings).
+                  --workers N               update: files built at once (default: CPU cores / 4, at most 3).
                   --no-gzip                 Write .xml instead of .xml.gz.
                   --unescaped               Put raw SKUs in <loc>, without percent-encoding (to test the library's escaping).
                   --base-url URL            Public base URL for <loc> (default: Shops:<shop>:BaseUrl).
@@ -84,7 +93,11 @@ static async Task GenerateAsync(ToolContext ctx)
     var layout = ctx.Get("layout") ?? "daily";
     var gzip = ctx.Get("no-gzip") is null;
     var unescaped = ctx.Get("unescaped") is not null;
-    Console.WriteLine($"{Tool}: generating {shop} sitemaps ({layout} layout, {(gzip ? "gzip" : "uncompressed")}{(unescaped ? ", UNESCAPED URLs" : "")}) for {baseUrl}");
+    var format = SitemapFormat.Parse(ctx.Get("format"));
+    var imageBaseUrl = ctx.ImageBaseUrl;
+    if (format != SitemapFormat.Basic && (layout != "daily" || unescaped))
+        throw new ArgumentException($"--format {format.Name} works with the daily layout and escaped URLs only.");
+    Console.WriteLine($"{Tool}: generating {shop} sitemaps ({format.Name} format, {layout} layout, {(gzip ? "gzip" : "uncompressed")}{(unescaped ? ", UNESCAPED URLs" : "")}) for {baseUrl}");
 
     var stats = new RunStats();
     var publisher = new SitemapPublisher(ctx.OutputRoot, shop);
@@ -115,12 +128,15 @@ static async Task GenerateAsync(ToolContext ctx)
             // changes all set UpdatedAt, so it moves exactly when the file's content changes.
             foreach (var day in await ListingDayReader.DaysWithListedItemsAsync(db, shop))
             {
-                var items = await ListingDayReader.ReadDayAsync(db, shop, day);
-                for (var part = 0; part * SitemapPaths.MaxUrlsPerFile < items.Count; part++)
+                var items = await ListingDayReader.ReadDayAsync(db, shop, day, details: format.Details);
+                for (var part = 0; part * format.PartSize < items.Count; part++)
                 {
-                    var (listed, lastChange) = DailyPart(items, part, baseUrl, unescaped);
-                    if (listed.Count == 0) continue; // everything in this part has closed: no file
-                    await WriteSitemapAsync(DailyName(day, part), listed, lastChange);
+                    var slice = PartSlice(items, part, format);
+                    if (!slice.Any(i => i.Status == ItemStatus.Listed)) continue; // everything in this part has closed: no file
+                    var name = SitemapFile.Name(DailyName(day, part), gzip);
+                    urls += await WritePartAsync(format, slice, Path.Combine(publisher.StagingFolder, name), baseUrl, unescaped, imageBaseUrl);
+                    sitemaps.Add(new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, name)), SitemapTime.ForLibrary(slice.Max(i => i.UpdatedAt))));
+                    Console.Write($"\r  {sitemaps.Count} files, {urls:N0} URLs, {stats.Elapsed.TotalSeconds:F1}s   ");
                 }
             }
         }
@@ -138,7 +154,7 @@ static async Task GenerateAsync(ToolContext ctx)
         publisher.CompareWithLive().Print();
         publisher.Publish();
         // Only the daily layout can be updated incrementally; any other run makes the next update refuse.
-        if (layout == "daily") new SitemapState(watermark, baseUrl, gzip, unescaped).Save(ctx.OutputRoot, shop);
+        if (layout == "daily") new SitemapState(watermark, baseUrl, gzip, unescaped, format.Name, imageBaseUrl).Save(ctx.OutputRoot, shop);
         else SitemapState.Delete(ctx.OutputRoot, shop);
     }
     catch
@@ -159,14 +175,22 @@ static Url MakeUrl(string baseUrl, bool unescaped, int sellerId, string sku, Dat
 
 static string DailyName(DateTime day, int part) => $"sitemap-{day:yyyy-MM-dd}-{part + 1}";
 
-// One part of a listing day: the Listed items among the day's items [part*50k, (part+1)*50k), and the file's lastmod
-// (newest UpdatedAt of any item in the part, closed ones included). Shared by generate and update, so an updated
-// file is byte-identical to what a full generate would write.
-static (List<Url> Listed, DateTime LastChange) DailyPart(List<DayItem> dayItems, int part, string baseUrl, bool unescaped)
+// One part of a listing day: the day's items [part*PartSize, (part+1)*PartSize), closed ones included, so that an
+// item never changes part. The file's lastmod is the newest UpdatedAt in the slice. Shared by generate and update,
+// so an updated file is byte-identical to what a full generate would write.
+static List<DayItem> PartSlice(List<DayItem> dayItems, int part, SitemapFormat format)
 {
-    var slice = dayItems.Skip(part * SitemapPaths.MaxUrlsPerFile).Take(SitemapPaths.MaxUrlsPerFile).ToList();
+    var start = part * format.PartSize;
+    return dayItems.GetRange(start, Math.Min(format.PartSize, dayItems.Count - start));
+}
+
+// Writes the Listed items of a part in the given format; returns the number of <url> entries.
+static async Task<int> WritePartAsync(SitemapFormat format, List<DayItem> slice, string path, string baseUrl, bool unescaped, string imageBaseUrl)
+{
+    if (format == SitemapFormat.Localized) return LocalizedSitemapWriter.Write(path, slice, baseUrl, imageBaseUrl);
     var listed = slice.Where(i => i.Status == ItemStatus.Listed).Select(i => MakeUrl(baseUrl, unescaped, i.SellerId, i.Sku, i.UpdatedAt)).ToList();
-    return (listed, slice.Max(i => i.UpdatedAt));
+    await SitemapFile.WriteAsync(new Sitemap(listed).ToXml(), path);
+    return listed.Count;
 }
 
 // Incremental rebuild of the daily layout. Finds the items changed since the last run (UpdatedAt index), maps each
@@ -183,7 +207,8 @@ static async Task UpdateAsync(ToolContext ctx)
     var folder = SitemapPaths.ShopFolder(ctx.OutputRoot, shop);
     var indexPath = Path.Combine(folder, SitemapPaths.IndexFileName);
     if (!File.Exists(indexPath)) throw new InvalidOperationException($"{indexPath} is missing. Run: generate --shop {shop.Slug()}");
-    Console.WriteLine($"{Tool}: updating {shop} sitemaps changed since {state}");
+    var format = SitemapFormat.Parse(state.Format);
+    Console.WriteLine($"{Tool}: updating {shop} sitemaps ({format.Name} format) changed since {state}");
     foreach (var stale in Directory.GetFiles(folder, ".tmp-*")) File.Delete(stale); // left by an update that crashed
 
     await using var db = NpgsqlDataSource.Create(ctx.ConnectionString);
@@ -226,15 +251,14 @@ static async Task UpdateAsync(ToolContext ctx)
             foreach (var day in days)
             {
                 var t = Stopwatch.StartNew();
-                var items = await ListingDayReader.ReadDayAsync(db, shop, day.Key);
+                var items = await ListingDayReader.ReadDayAsync(db, shop, day.Key, details: format.Details);
                 var position = new Dictionary<long, int>(items.Count);
                 for (var i = 0; i < items.Count; i++) position[items[i].Id] = i;
-                var parts = day.Select(c => position.TryGetValue(c.Id, out var p) ? p / SitemapPaths.MaxUrlsPerFile : -1)
+                var parts = day.Select(c => position.TryGetValue(c.Id, out var p) ? p / format.PartSize : -1)
                                .Where(p => p >= 0).Distinct().Order().ToList();
                 readTime += t.Elapsed;
                 foreach (var part in parts)
-                    await queue.Writer.WriteAsync((day.Key, part, items.GetRange(part * SitemapPaths.MaxUrlsPerFile,
-                        Math.Min(SitemapPaths.MaxUrlsPerFile, items.Count - part * SitemapPaths.MaxUrlsPerFile))));
+                    await queue.Writer.WriteAsync((day.Key, part, PartSlice(items, part, format)));
             }
             queue.Writer.Complete();
         }
@@ -246,28 +270,28 @@ static async Task UpdateAsync(ToolContext ctx)
     {
         var name = SitemapFile.Name(DailyName(w.Day, w.Part), state.Gzip);
         var path = Path.Combine(folder, name);
-        var (listed, lastChange) = DailyPart(w.Slice, 0, state.BaseUrl, state.Unescaped);
-        if (listed.Count == 0)
+        var lastChange = w.Slice.Max(i => i.UpdatedAt);
+        if (!w.Slice.Any(i => i.Status == ItemStatus.Listed))
         {
             results.Add(new PartResult(name, "removed", lastChange, 0, 0));
             return;
         }
 
-        // The temp name keeps the real extension: SitemapFile gzips by name.
+        // The temp name keeps the real extension: the writers gzip by name.
         var tmp = Path.Combine(folder, $".tmp-{Environment.ProcessId}-{name}");
         File.Delete(tmp);
-        await SitemapFile.WriteAsync(new Sitemap(listed).ToXml(), tmp);
+        var count = await WritePartAsync(format, w.Slice, tmp, state.BaseUrl, state.Unescaped, state.ImageBaseUrl);
         var existed = File.Exists(path);
         if (existed && SitemapFile.SameContent(tmp, path))
         {
             File.Delete(tmp);
-            results.Add(new PartResult(name, "identical", lastChange, listed.Count, 0));
+            results.Add(new PartResult(name, "identical", lastChange, count, 0));
         }
         else
         {
             var size = new FileInfo(tmp).Length;
             File.Move(tmp, path, overwrite: true);
-            results.Add(new PartResult(name, existed ? "changed" : "added", lastChange, listed.Count, size));
+            results.Add(new PartResult(name, existed ? "changed" : "added", lastChange, count, size));
         }
     });
     List<string> Names(string kind) => results.Where(r => r.Kind == kind).Select(r => r.Name).Order(StringComparer.Ordinal).ToList();

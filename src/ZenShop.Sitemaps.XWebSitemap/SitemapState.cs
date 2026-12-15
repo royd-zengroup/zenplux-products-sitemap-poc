@@ -8,7 +8,8 @@ using ZenShop.Data.Entities;
 /// Kept next to (not inside) the served shop folder: <c>{output}/.{shop}-sitemap-state.json</c>.
 /// </summary>
 /// <param name="Watermark">Newest item UpdatedAt (JST wall clock) the published files include.</param>
-internal sealed record SitemapState(DateTime Watermark, string BaseUrl, bool Gzip, bool Unescaped)
+internal sealed record SitemapState(DateTime Watermark, string BaseUrl, bool Gzip, bool Unescaped,
+                                    string Format = "basic", string ImageBaseUrl = "")
 {
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
 

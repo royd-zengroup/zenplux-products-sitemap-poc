@@ -17,6 +17,11 @@ namespace ZenShop.Sitemaps.Common;
 public static partial class SitemapValidator
 {
     private const string Ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
+    private const string XhtmlNs = "http://www.w3.org/1999/xhtml";
+    private const string ImageNs = "http://www.google.com/schemas/sitemap-image/1.1";
+
+    [GeneratedRegex(@"^[a-z0-9]+(?:-[a-z0-9]+)*$")]
+    private static partial Regex ValidSlug();
 
     // RFC 3986 path characters: unreserved, sub-delims, ':' '@', or a %XX escape. Anything else (space, '#', '?',
     // non-ASCII, a bare '%') makes the URL invalid or changes its meaning.
@@ -26,6 +31,7 @@ public static partial class SitemapValidator
     public sealed class Report
     {
         public long Expected, Found, Duplicates, Unexpected, BadEscaping, LastModMismatch, LastModMissing, WrongOffset, Missing;
+        public long BadSlug, BadAlternates, MissingImage; public bool Localized;
         public int Files, MaxUrlsInFile; public long MaxFileBytes;
         public readonly List<string> Errors = [];
         public readonly List<string> Samples = [];
@@ -36,11 +42,15 @@ public static partial class SitemapValidator
     }
 
     /// <param name="requiredOffset">Zone every lastmod must be written in, e.g. "+09:00"; null accepts any.</param>
+    /// <param name="localizedImageBaseUrl">
+    /// Set for the localized format (/{lang}/{slug}/p/..., one &lt;url&gt; per product and language, hreflang alternates,
+    /// main image); the image host prefix every &lt;image:loc&gt; must start with. Null for the basic format.
+    /// </param>
     public static async Task<Report> ValidateAsync(string connectionString, Shop shop, string folder, string baseUrl, string? webUrl,
-                                                   int httpSamples, string? requiredOffset)
+                                                   int httpSamples, string? requiredOffset, string? localizedImageBaseUrl = null)
     {
         var sw = Stopwatch.StartNew();
-        var report = new Report();
+        var report = new Report { Localized = localizedImageBaseUrl is not null };
         baseUrl = baseUrl.TrimEnd('/');
         var productPrefix = baseUrl + ProductUrl.PathPrefix;
         var sitemapPrefix = baseUrl + SitemapPaths.UrlPrefix;
@@ -50,7 +60,7 @@ public static partial class SitemapValidator
         var expected = new Dictionary<string, DateTime>();
         await foreach (var batch in ListedItemReader.ReadBatchesAsync(db, shop))
             foreach (var i in batch) expected[$"{i.SellerId}:{i.Sku}"] = i.UpdatedAt;
-        report.Expected = expected.Count;
+        report.Expected = expected.Count * (report.Localized ? SiteLanguages.All.Count : 1);
         Console.WriteLine($"  loaded {expected.Count:N0} Listed items from the database in {sw.Elapsed.TotalSeconds:F1}s");
 
         // 2. The index.
@@ -77,7 +87,7 @@ public static partial class SitemapValidator
         report.Files = sitemapFiles.Count;
 
         // 3. Every URL in every sitemap.
-        var seen = new HashSet<string>(expected.Count);
+        var seen = new HashSet<string>((int)report.Expected);
         var oddLocs = new List<string>();
         var allLocs = new List<string>();
         foreach (var file in sitemapFiles)
@@ -92,7 +102,8 @@ public static partial class SitemapValidator
             while (r.ReadToFollowing("url", Ns))
             {
                 count++;
-                string? loc = null, lastmod = null;
+                string? loc = null, lastmod = null, imageLoc = null;
+                var links = new List<(string HrefLang, string Href)>(4);
                 using (var u = r.ReadSubtree())
                 {
                     // ReadElementContentAsString already moves to the next node, so only call Read() when nothing was
@@ -110,12 +121,22 @@ public static partial class SitemapValidator
                                 case "changefreq": Tally(report.ChangeFreqs, u.ReadElementContentAsString().Trim()); continue;
                             }
                         }
+                        else if (u.NodeType == XmlNodeType.Element && u.Depth == 1 && u.NamespaceURI == XhtmlNs && u.LocalName == "link")
+                        {
+                            if (u.GetAttribute("rel") == "alternate") links.Add((u.GetAttribute("hreflang") ?? "", u.GetAttribute("href") ?? ""));
+                        }
+                        else if (u.NodeType == XmlNodeType.Element && u.Depth == 2 && u.NamespaceURI == ImageNs && u.LocalName == "loc")
+                        {
+                            imageLoc = u.ReadElementContentAsString().Trim();
+                            continue;
+                        }
                         u.Read();
                     }
                 }
                 report.Found++;
                 if (loc is null) { report.Error($"{Path.GetFileName(file)}: <url> without <loc>"); continue; }
-                CheckLoc(report, loc, lastmod, productPrefix, expected, seen, requiredOffset);
+                if (report.Localized) CheckLocalized(report, loc, links, imageLoc, baseUrl, localizedImageBaseUrl!);
+                CheckLoc(report, loc, lastmod, report.Localized ? baseUrl : productPrefix, expected, seen, requiredOffset, report.Localized);
                 if (allLocs.Count < 1_000_000) allLocs.Add(loc);
                 if (oddLocs.Count < 10_000 && loc.Contains('%')) oddLocs.Add(loc);
             }
@@ -127,11 +148,12 @@ public static partial class SitemapValidator
             if (count > SitemapPaths.MaxUrlsPerFile) report.Error($"{Path.GetFileName(file)} has {count:N0} URLs (max {SitemapPaths.MaxUrlsPerFile:N0})");
         }
 
-        report.Missing = expected.Count - seen.Count;
+        report.Missing = report.Expected - seen.Count;
         if (report.Missing > 0)
         {
-            report.Error($"{report.Missing:N0} Listed items are missing from the sitemaps");
-            foreach (var k in expected.Keys.Where(k => !seen.Contains(k)).Take(5)) report.Sample($"missing: {k}");
+            report.Error($"{report.Missing:N0} Listed item URLs are missing from the sitemaps");
+            var langs = report.Localized ? SiteLanguages.All.Select(l => l.PathSegment + "|").ToList() : [""];
+            foreach (var k in expected.Keys.SelectMany(k => langs.Select(l => l + k)).Where(k => !seen.Contains(k)).Take(5)) report.Sample($"missing: {k}");
         }
         Console.WriteLine($"  checked {report.Found:N0} URLs in {report.Files} files in {sw.Elapsed.TotalSeconds:F1}s");
 
@@ -143,13 +165,24 @@ public static partial class SitemapValidator
     }
 
     private static void CheckLoc(Report report, string loc, string? lastmod, string productPrefix,
-                                 Dictionary<string, DateTime> expected, HashSet<string> seen, string? requiredOffset)
+                                 Dictionary<string, DateTime> expected, HashSet<string> seen, string? requiredOffset, bool localized)
     {
         if (!loc.StartsWith(productPrefix, StringComparison.Ordinal))
         {
             report.Unexpected++; report.Error($"URL outside {productPrefix}: {loc}"); return;
         }
         var rest = loc[productPrefix.Length..];
+        var seenPrefix = "";
+        if (localized)
+        {
+            // /{lang}/{slug}/p/{sellerId}:{sku}: language and slug are checked in CheckLocalized.
+            if (!ProductUrl.TrySplitLocalized("/" + rest.TrimStart('/'), out var lang, out _, out var after))
+            {
+                report.Unexpected++; report.Error($"not a localized product URL: {loc}"); return;
+            }
+            seenPrefix = lang + "|";
+            rest = after;
+        }
         if (!ValidPathSegment().IsMatch(rest))
         {
             report.BadEscaping++; report.Error($"not correctly escaped: {loc}");
@@ -159,7 +192,7 @@ public static partial class SitemapValidator
             report.Unexpected++; report.Error($"not a product URL: {loc}"); return;
         }
         var key = $"{sellerId}:{sku}";
-        if (!seen.Add(key)) { report.Duplicates++; report.Error($"duplicate: {loc}"); return; }
+        if (!seen.Add(seenPrefix + key)) { report.Duplicates++; report.Error($"duplicate: {loc}"); return; }
         if (!expected.TryGetValue(key, out var updatedAt))
         {
             report.Unexpected++; report.Error($"not a Listed item (sold, gone or mis-escaped): {loc}"); return;
@@ -187,6 +220,40 @@ public static partial class SitemapValidator
         {
             report.LastModMismatch++;
             if (report.LastModMismatch <= 5) report.Error($"lastmod {lastmod} != UpdatedAt {updatedAt:yyyy-MM-ddTHH:mm:ss.FFFFFF} JST for {loc}");
+        }
+    }
+
+    // The localized format's extras: known language, well-formed slug, hreflang alternates for every language plus
+    // x-default that all point to this product with the same slug (one of them being this URL), and a main image.
+    private static void CheckLocalized(Report report, string loc, List<(string HrefLang, string Href)> links, string? imageLoc,
+                                       string baseUrl, string imageBaseUrl)
+    {
+        if (!loc.StartsWith(baseUrl + "/", StringComparison.Ordinal) ||
+            !ProductUrl.TrySplitLocalized(loc[baseUrl.Length..], out var langSegment, out var slug, out var rest)) return; // reported by CheckLoc
+        var lang = SiteLanguages.Find(langSegment);
+        if (lang is null || lang.PathSegment != langSegment)
+        {
+            report.Unexpected++; report.Error($"unknown language '{langSegment}': {loc}");
+        }
+        if (slug.Length > ProductUrl.MaxSlugLength || !ValidSlug().IsMatch(slug))
+        {
+            report.BadSlug++; if (report.BadSlug <= 5) report.Error($"bad slug '{slug}': {loc}");
+        }
+        if (!ProductUrl.TryParse(rest, out var sellerId, out var sku)) return; // reported by CheckLoc
+
+        var expectedLinks = SiteLanguages.All.Select(l => (l.HrefLang, ProductUrl.LocalizedAbsolute(baseUrl, l, slug, sellerId, sku)))
+            .Append(("x-default", ProductUrl.LocalizedAbsolute(baseUrl, SiteLanguages.Default, slug, sellerId, sku)))
+            .ToList();
+        if (links.Count != expectedLinks.Count || !expectedLinks.All(links.Contains) || lang is null ||
+            !links.Contains((lang.HrefLang, loc)))
+        {
+            report.BadAlternates++;
+            if (report.BadAlternates <= 5) report.Error($"hreflang alternates [{string.Join(", ", links.Select(l => $"{l.HrefLang}={l.Href}"))}] wrong for {loc}");
+        }
+        if (imageLoc is null || !imageLoc.StartsWith(imageBaseUrl, StringComparison.Ordinal) || !imageLoc.EndsWith("-large.jpg", StringComparison.Ordinal))
+        {
+            report.MissingImage++;
+            if (report.MissingImage <= 5) report.Error($"missing or unexpected image '{imageLoc}' for {loc}");
         }
     }
 
@@ -237,6 +304,9 @@ public static partial class SitemapValidator
     {
         Console.WriteLine($"  expected {r.Expected:N0}, found {r.Found:N0}, missing {r.Missing:N0}, unexpected {r.Unexpected:N0}, duplicates {r.Duplicates:N0}, " +
                           $"bad escaping {r.BadEscaping:N0}, lastmod mismatches {r.LastModMismatch:N0}, without lastmod {r.LastModMissing:N0}, wrong offset {r.WrongOffset:N0}");
+        if (r.Localized)
+            Console.WriteLine($"  localized format ({string.Join(", ", SiteLanguages.All.Select(l => l.PathSegment))} per product): " +
+                              $"bad slugs {r.BadSlug:N0}, wrong hreflang alternates {r.BadAlternates:N0}, missing images {r.MissingImage:N0}");
         if (r.Offsets.Count > 0) Console.WriteLine($"  lastmod offsets: {string.Join(", ", r.Offsets.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
         Console.WriteLine($"  {r.Files} files, max {r.MaxUrlsInFile:N0} URLs and {r.MaxFileBytes / 1024.0 / 1024:N1} MB (uncompressed) per file");
         if (r.Priorities.Count > 0) Console.WriteLine($"  <priority> values: {string.Join(", ", r.Priorities.Select(p => $"{p.Key} ×{p.Value:N0}"))}");

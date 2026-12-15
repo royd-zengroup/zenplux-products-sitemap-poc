@@ -63,7 +63,9 @@ internal static class ChangesCommand
             nextSku = await cmd.ExecuteScalarAsync() is long n ? n : throw new InvalidOperationException($"No shop_state row for {shop}. Re-run seed.");
         var gen = new ItemGenerator(shop, rng, new SellerPicker(firstSeller, sellerCount, seed.SellerSkew, new Random(s.RandomSeed)), seed.OddSkuRate);
         var newRows = new List<ItemRow>();
+        var maxId = await Db.ScalarAsync(conn, "SELECT coalesce(max(id), 0) FROM item");
         BulkWriter.WriteItems(conn, added, seed.BatchSize, i => { var r = gen.NewListed(nextSku + i, now); newRows.Add(r); return r; }, _ => { });
+        await ImageWriter.AddForAsync(conn, "i.id > @maxId", ("maxId", maxId));
         await Db.ExecAsync(conn, "UPDATE shop_state SET next_sku_number = @next WHERE shop = @shop", shopParam, ("next", nextSku + added));
 
         await tx.CommitAsync();

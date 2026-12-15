@@ -40,6 +40,7 @@ The daily job rebuilds every sitemap in under half a minute, and every check pas
 | Checks | all passed | all passed |
 
 - **Correct and complete:** every live product appeared exactly once, and no sold or expired product was listed. Every "last changed" time matched the database. Every sampled link opened the right page.
+- **The sites' full format works too:** an English and a Hong Kong entry for every product, linked to each other, with the product photo. That's twice the entries and ten times the data, yet ZenPlus still takes about 28 seconds, and every check passed.
 - **Quick updates:** only the files that contain a changed product are rebuilt. A single new listing appears in the sitemaps in about 1.5 seconds; even 20,000 changes take about 14 seconds on ZenPlus.
 - **Every file changes daily:** so many items sell each day that search engines will download all 45 MB of files daily. Compression keeps that small; uncompressed it would be 459 MB.
 

@@ -48,6 +48,9 @@ public sealed class ToolContext
     /// <summary>Where ZenShop.Web serves this shop locally, for HTTP spot checks.</summary>
     public string? WebUrl => Get("web-url") ?? Config[$"Shops:{Shop}:WebUrl"];
 
+    /// <summary>Image host prefix for the localized format's &lt;image:loc&gt;, ending in '/'.</summary>
+    public string ImageBaseUrl => (Get("image-base-url") ?? Config["ImageBaseUrl"] ?? "https://static.zenplus.example/images/").TrimEnd('/') + "/";
+
     /// <summary>Folder that holds one sub-folder per shop. Default: ZenShop.Web's wwwroot/sitemaps.</summary>
     public string OutputRoot => SitemapPaths.ResolveRoot(Get("output") ?? Config["OutputRoot"] ?? "src/ZenShop.Web/wwwroot/sitemaps");
 }

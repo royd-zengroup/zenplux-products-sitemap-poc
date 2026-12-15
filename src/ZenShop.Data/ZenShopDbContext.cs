@@ -10,6 +10,7 @@ public class ZenShopDbContext(DbContextOptions<ZenShopDbContext> options) : DbCo
     public DbSet<Seller> Sellers => Set<Seller>();
     public DbSet<Item> Items => Set<Item>();
     public DbSet<ShopState> ShopStates => Set<ShopState>();
+    public DbSet<ItemImage> ItemImages => Set<ItemImage>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -41,6 +42,14 @@ public class ZenShopDbContext(DbContextOptions<ZenShopDbContext> options) : DbCo
             e.Property(x => x.ListedAt).HasColumnType(JstTimestamp);
             e.Property(x => x.UpdatedAt).HasColumnType(JstTimestamp);
             e.Property(x => x.ClosedAt).HasColumnType(JstTimestamp);
+        });
+
+        b.Entity<ItemImage>(e =>
+        {
+            // No foreign key: like item rows, images are bulk-loaded and never deleted one by one.
+            e.ToTable("item_image");
+            e.HasKey(x => new { x.ItemId, x.Position }); // main image lookup: (item_id, position = 0)
+            e.Property(x => x.Path).HasMaxLength(160);
         });
 
         b.Entity<ShopState>(e =>

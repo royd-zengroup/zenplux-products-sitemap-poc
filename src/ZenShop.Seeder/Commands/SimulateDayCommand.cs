@@ -72,8 +72,10 @@ internal static class SimulateDayCommand
             var toAdd = (long)Math.Round(listedAtStart * sim.NewItemRate);
             var rng = new Random(daySeed);
             var gen = new ItemGenerator(shop, rng, new SellerPicker(firstSeller, sellerCount, seed.SellerSkew, new Random(s.RandomSeed)), seed.OddSkuRate);
+            var maxId = await Db.ScalarAsync(conn, "SELECT coalesce(max(id), 0) FROM item");
             BulkWriter.WriteItems(conn, toAdd, seed.BatchSize,
                 i => gen.NewListed(nextSku + i, prev + TimeSpan.FromDays((i + rng.NextDouble()) / toAdd)), _ => { });
+            await ImageWriter.AddForAsync(conn, "i.id > @maxId", ("maxId", maxId));
 
             await Db.ExecAsync(conn, """
                 UPDATE shop_state SET simulated_now = @now, next_sku_number = @next, simulated_days = @day WHERE shop = @shop

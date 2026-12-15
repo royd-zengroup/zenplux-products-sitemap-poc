@@ -11,7 +11,7 @@ public sealed class ItemGenerator(Shop shop, Random rng, SellerPicker sellers, d
     public ItemRow NewListed(long skuNumber, DateTime listedAt)
     {
         var sku = NextSku(skuNumber);
-        return new ItemRow(sellers.Pick(rng), sku, "Item " + sku, NextPrice(), ItemStatus.Listed, listedAt, listedAt, null);
+        return new ItemRow(sellers.Pick(rng), sku, TitleGenerator.For(shop, skuNumber), NextPrice(), ItemStatus.Listed, listedAt, listedAt, null);
     }
 
     /// <summary>Price: log-normal, median about 35, clamped to 1..20,000; larger prices end in .99 or .00.</summary>

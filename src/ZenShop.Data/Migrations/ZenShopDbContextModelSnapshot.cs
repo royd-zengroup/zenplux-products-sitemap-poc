@@ -93,6 +93,28 @@ namespace ZenShop.Data.Migrations
                     b.ToTable("item", (string)null);
                 });
 
+            modelBuilder.Entity("ZenShop.Data.Entities.ItemImage", b =>
+                {
+                    b.Property<long>("ItemId")
+                        .HasColumnType("bigint")
+                        .HasColumnName("item_id");
+
+                    b.Property<short>("Position")
+                        .HasColumnType("smallint")
+                        .HasColumnName("position");
+
+                    b.Property<string>("Path")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)")
+                        .HasColumnName("path");
+
+                    b.HasKey("ItemId", "Position")
+                        .HasName("pk_item_image");
+
+                    b.ToTable("item_image", (string)null);
+                });
+
             modelBuilder.Entity("ZenShop.Data.Entities.Seller", b =>
                 {
                     b.Property<int>("Id")

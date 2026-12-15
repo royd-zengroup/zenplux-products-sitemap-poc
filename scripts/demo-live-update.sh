@@ -47,13 +47,14 @@ SITE="$(echo "${NEW:-${SOLD:-$PRICE}}" | sed -E 's#^(https?://[^/]+).*#\1#')"
 INDEX="$SITE/sitemaps/sitemap-index.xml"
 mapfile -t FILES < <(curl -sf "$INDEX" | grep -o '<loc>[^<]*' | sed 's/<loc>//')
 # Download every sitemap file once, the way a crawler would (gzip streams can be concatenated),
-# keeping only the entries (<loc> and the <lastmod> line after it) of the products we check.
+# keeping only the entries (<loc> and the <lastmod> line after it) of the products we check. Entries are matched on
+# their /p/{seller}:{sku} ending, which both formats share (basic: /product/p/..., localized: /en/{slug}/p/... and /hk/...).
 t3=$(now)
-curl -sf "${FILES[@]}" | gunzip -c | grep -A1 -F -f <(for u in $NEW $SOLD $PRICE; do echo "<loc>$u</loc>"; done) >"$FOUND" || true
+curl -sf "${FILES[@]}" | gunzip -c | grep -A1 -F -f <(for u in $NEW $SOLD $PRICE; do echo "${u#*/product}</loc>"; done) >"$FOUND" || true
 echo "  downloaded $INDEX and its ${#FILES[@]} sitemap files in $(secs "$t3" "$(now)") s"
 
 status() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
-in_sitemaps() { grep -qF "<loc>$1</loc>" "$FOUND" && echo "listed in the sitemaps" || echo "not in the sitemaps"; }
+in_sitemaps() { grep -qF "${1#*/product}</loc>" "$FOUND" && echo "listed in the sitemaps" || echo "not in the sitemaps"; }
 ok=1
 check() { # url, expected HTTP status, expected sitemap presence, label
   local s p; s="$(status "$1")"; p="$(in_sitemaps "$1")"
@@ -64,7 +65,7 @@ check() { # url, expected HTTP status, expected sitemap presence, label
 [[ -n "$SOLD" ]] && check "$SOLD" 410 "not in the sitemaps" "sold"
 if [[ -n "$PRICE" ]]; then
   check "$PRICE" 200 "listed in the sitemaps" "price change"
-  echo "               its sitemap entry now says: $(grep -A1 -F "<loc>$PRICE</loc>" "$FOUND" | grep -o '<lastmod>[^<]*' | sed 's/<lastmod>//') (lastmod = time of the change)"
+  echo "               its sitemap entry now says: $(grep -A1 -F "${PRICE#*/product}</loc>" "$FOUND" | grep -o '<lastmod>[^<]*' | sed 's/<lastmod>//' | head -1) (lastmod = time of the change)"
 fi
 
 bold "Result"
