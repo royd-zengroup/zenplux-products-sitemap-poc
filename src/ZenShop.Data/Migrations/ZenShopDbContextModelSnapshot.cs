@@ -71,6 +71,9 @@ namespace ZenShop.Data.Migrations
                     b.HasKey("Id")
                         .HasName("pk_item");
 
+                    b.HasIndex("ListedAt")
+                        .HasDatabaseName("ix_item_listed_at");
+
                     b.HasIndex("SellerId")
                         .HasDatabaseName("ix_item_seller_id");
 

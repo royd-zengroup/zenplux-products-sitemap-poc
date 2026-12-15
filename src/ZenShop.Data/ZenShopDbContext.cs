@@ -33,6 +33,7 @@ public class ZenShopDbContext(DbContextOptions<ZenShopDbContext> options) : DbCo
             e.HasIndex(x => x.Sku).IsUnique();
             e.HasIndex(x => new { x.Status, x.Id });       // keyset reads of listed items
             e.HasIndex(x => new { x.Status, x.ListedAt }); // date-partitioned sitemaps
+            e.HasIndex(x => x.ListedAt);                   // all items of one listing day, any status (stable sitemap parts)
             e.HasIndex(x => x.UpdatedAt);
             // SellerId index is created by convention for the FK.
 

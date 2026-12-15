@@ -3,6 +3,7 @@ using X.Web.Sitemap;
 using X.Web.Sitemap.Extensions;
 using X.Web.Sitemap.Generators;
 using ZenShop.Data;
+using ZenShop.Data.Entities;
 using ZenShop.Data.Queries;
 using ZenShop.Sitemaps.Common;
 
@@ -12,8 +13,10 @@ using ZenShop.Sitemaps.Common;
 // - <loc> is written as given, only XML-escaped: we must pass URLs that are already percent-encoded.
 //   --unescaped passes raw SKUs instead, to show what happens otherwise (verify then fails).
 // - Url.Priority is a non-nullable double defaulting to 0.0 and is always written: we set the protocol default 0.5.
-// - SitemapGenerator splits at 5,000 URLs by default: we raise it to the protocol maximum of 50,000.
-// - No gzip and no incremental updates: every run regenerates everything.
+// - SitemapGenerator splits at 5,000 URLs by default and holds every URL in memory (~2 GB for 3M): not used,
+//   we cut files ourselves and serialize each with Sitemap.ToXml().
+// - No gzip and no incremental updates. We gzip the library's XML ourselves, and the daily layout keeps
+//   file membership stable so that most files come out byte-identical from one day to the next.
 // - lastmod: a UTC DateTime is written as +00:00; any other DateTime with the offset of the process time zone.
 //   An explicit offset is impossible (setting Url.LastMod is parsed back to a local DateTime). Our timestamps are
 //   JST wall clock and lastmod must be +09:00, so the job refuses to run unless the process time zone is JST.
@@ -44,8 +47,9 @@ try
                   verify     Check the published sitemaps against the database (and the web app, if running).
 
                 Options:
-                  --mode batched|generator  batched (default): one Sitemap per 50k keyset batch, streamed from the database.
-                                            generator: the library's SitemapGenerator over all URLs at once.
+                  --layout daily|id         daily (default): files per JST listing day (parts of up to 50k), stable membership.
+                                            id: consecutive 50k chunks of Listed items in Id order (baseline).
+                  --no-gzip                 Write .xml instead of .xml.gz.
                   --unescaped               Put raw SKUs in <loc>, without percent-encoding (to test the library's escaping).
                   --base-url URL            Public base URL for <loc> (default: Shops:<shop>:BaseUrl).
                   --output DIR              Sitemap root folder (default: src/ZenShop.Web/wwwroot/sitemaps).
@@ -64,54 +68,69 @@ catch (Exception e) when (e is ArgumentException or InvalidOperationException or
 
 static async Task GenerateAsync(ToolContext ctx)
 {
+    SitemapTime.RequireJstProcess();
     var shop = ctx.Shop;
     var baseUrl = ctx.BaseUrl.TrimEnd('/');
-    var mode = ctx.Get("mode") ?? "batched";
+    var layout = ctx.Get("layout") ?? "daily";
+    var gzip = ctx.Get("no-gzip") is null;
     var unescaped = ctx.Get("unescaped") is not null;
-    SitemapTime.RequireJstProcess();
-    Console.WriteLine($"{Tool}: generating {shop} sitemaps ({mode} mode{(unescaped ? ", UNESCAPED URLs" : "")}) for {baseUrl}");
+    Console.WriteLine($"{Tool}: generating {shop} sitemaps ({layout} layout, {(gzip ? "gzip" : "uncompressed")}{(unescaped ? ", UNESCAPED URLs" : "")}) for {baseUrl}");
 
     var stats = new RunStats();
     var publisher = new SitemapPublisher(ctx.OutputRoot, shop);
     await using var db = NpgsqlDataSource.Create(ctx.ConnectionString);
 
-    Url ToUrl(ListedItem i) => new()
+    Url ToUrl(int sellerId, string sku, DateTime updatedAt) => new()
     {
-        Location = unescaped ? $"{baseUrl}{ProductUrl.PathPrefix}{i.SellerId}:{i.Sku}" : ProductUrl.Absolute(baseUrl, i.SellerId, i.Sku),
-        TimeStamp = SitemapTime.ForLibrary(i.UpdatedAt), // JST wall clock → written as +09:00
+        Location = unescaped ? $"{baseUrl}{ProductUrl.PathPrefix}{sellerId}:{sku}" : ProductUrl.Absolute(baseUrl, sellerId, sku),
+        TimeStamp = SitemapTime.ForLibrary(updatedAt), // JST wall clock → written as +09:00
         Priority = Priority,
     };
 
     long urls = 0;
     var sitemaps = new List<SitemapInfo>();
+    async Task WriteSitemapAsync(string baseName, IReadOnlyCollection<Url> nodes, DateTime lastChangeJst)
+    {
+        var name = SitemapFile.Name(baseName, gzip);
+        await SitemapFile.WriteAsync(new Sitemap(nodes).ToXml(), Path.Combine(publisher.StagingFolder, name));
+        sitemaps.Add(new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, name)), SitemapTime.ForLibrary(lastChangeJst)));
+        urls += nodes.Count;
+        Console.Write($"\r  {sitemaps.Count} files, {urls:N0} URLs, {stats.Elapsed.TotalSeconds:F1}s   ");
+    }
+
     try
     {
-        if (mode == "batched")
+        if (layout == "daily")
         {
-            // One keyset batch = one sitemap file, so only one batch is in memory at a time.
-            await foreach (var batch in ListedItemReader.ReadBatchesAsync(db, shop, SitemapPaths.MaxUrlsPerFile))
+            // One group per JST listing day, split into parts of up to 50,000 items. Parts are cut by position among
+            // ALL the day's items (closed ones included, which are never deleted), so an item never moves to another
+            // file. New listings only ever land in the newest day's files.
+            // The file's lastmod is the newest UpdatedAt of any of its items: selling, expiring, delisting and price
+            // changes all set UpdatedAt, so it moves exactly when the file's content changes.
+            foreach (var day in await ListingDayReader.DaysWithListedItemsAsync(db, shop))
             {
-                var name = $"sitemap-{sitemaps.Count + 1}.xml";
-                await new Sitemap(batch.Select(ToUrl)).SaveAsync(Path.Combine(publisher.StagingFolder, name));
-                sitemaps.Add(new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, name)), SitemapTime.ForLibrary(batch.Max(i => i.UpdatedAt))));
-                urls += batch.Count;
-                Console.Write($"\r  {sitemaps.Count} files, {urls:N0} URLs, {stats.Elapsed.TotalSeconds:F1}s   ");
+                var items = await ListingDayReader.ReadDayAsync(db, shop, day);
+                for (var part = 0; part * SitemapPaths.MaxUrlsPerFile < items.Count; part++)
+                {
+                    var slice = items.Skip(part * SitemapPaths.MaxUrlsPerFile).Take(SitemapPaths.MaxUrlsPerFile).ToList();
+                    var listed = slice.Where(i => i.Status == ItemStatus.Listed).Select(i => ToUrl(i.SellerId, i.Sku, i.UpdatedAt)).ToList();
+                    if (listed.Count == 0) continue; // everything in this part has closed: no file
+                    await WriteSitemapAsync($"sitemap-{day:yyyy-MM-dd}-{part + 1}", listed, slice.Max(i => i.UpdatedAt));
+                }
             }
-            Console.WriteLine();
         }
-        else if (mode == "generator")
+        else if (layout == "id")
         {
-            // The library's own splitter, fed lazily from the database.
-            var all = ListedItemReader.ReadBatchesAsync(db, shop).ToBlockingEnumerable()
-                .SelectMany(b => b).Select(i => { urls++; return ToUrl(i); });
-            var generator = new SitemapGenerator { MaxNumberOfUrlsPerSitemap = SitemapPaths.MaxUrlsPerFile };
-            var files = generator.GenerateSitemaps(all, publisher.StagingFolder, "sitemap");
-            var now = SitemapTime.ForLibrary(Jst.Now());
-            sitemaps.AddRange(files.Select(f => new SitemapInfo(new Uri(SitemapPaths.PublicUrl(baseUrl, f.Name)), now)));
+            // Baseline: consecutive chunks of 50,000 Listed items in Id order. Closing items shifts every later chunk.
+            await foreach (var batch in ListedItemReader.ReadBatchesAsync(db, shop, SitemapPaths.MaxUrlsPerFile))
+                await WriteSitemapAsync($"sitemap-{sitemaps.Count + 1}", batch.Select(i => ToUrl(i.SellerId, i.Sku, i.UpdatedAt)).ToList(),
+                                        batch.Max(i => i.UpdatedAt));
         }
-        else throw new ArgumentException($"Unknown --mode '{mode}'. Use batched or generator.");
+        else throw new ArgumentException($"Unknown --layout '{layout}'. Use daily or id.");
+        Console.WriteLine();
 
         new SitemapIndexGenerator().GenerateSitemapIndex(sitemaps, publisher.StagingFolder, SitemapPaths.IndexFileName);
+        publisher.CompareWithLive().Print();
         publisher.Publish();
     }
     catch

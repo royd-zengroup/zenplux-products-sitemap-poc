@@ -82,12 +82,11 @@ public static partial class SitemapValidator
         var allLocs = new List<string>();
         foreach (var file in sitemapFiles)
         {
-            var bytes = new FileInfo(file).Length;
-            report.MaxFileBytes = Math.Max(report.MaxFileBytes, bytes);
-            if (bytes > SitemapPaths.MaxFileBytes) report.Error($"{Path.GetFileName(file)} is {bytes:N0} bytes (max {SitemapPaths.MaxFileBytes:N0})");
-
             var count = 0;
-            using var r = XmlReader.Create(file);
+            // The 50 MB limit is on the uncompressed size, so count the bytes after gunzip.
+            using var counted = new CountingStream(SitemapFile.OpenRead(file));
+            using (var r = XmlReader.Create(counted))
+            {
             r.MoveToContent();
             if (r.LocalName != "urlset" || r.NamespaceURI != Ns) report.Error($"{Path.GetFileName(file)}: root is <{r.Name} xmlns=\"{r.NamespaceURI}\">");
             while (r.ReadToFollowing("url", Ns))
@@ -120,6 +119,10 @@ public static partial class SitemapValidator
                 if (allLocs.Count < 1_000_000) allLocs.Add(loc);
                 if (oddLocs.Count < 10_000 && loc.Contains('%')) oddLocs.Add(loc);
             }
+            }
+            var bytes = counted.BytesRead;
+            report.MaxFileBytes = Math.Max(report.MaxFileBytes, bytes);
+            if (bytes > SitemapPaths.MaxFileBytes) report.Error($"{Path.GetFileName(file)} is {bytes:N0} bytes uncompressed (max {SitemapPaths.MaxFileBytes:N0})");
             report.MaxUrlsInFile = Math.Max(report.MaxUrlsInFile, count);
             if (count > SitemapPaths.MaxUrlsPerFile) report.Error($"{Path.GetFileName(file)} has {count:N0} URLs (max {SitemapPaths.MaxUrlsPerFile:N0})");
         }
@@ -231,7 +234,7 @@ public static partial class SitemapValidator
         Console.WriteLine($"  expected {r.Expected:N0}, found {r.Found:N0}, missing {r.Missing:N0}, unexpected {r.Unexpected:N0}, duplicates {r.Duplicates:N0}, " +
                           $"bad escaping {r.BadEscaping:N0}, lastmod mismatches {r.LastModMismatch:N0}, without lastmod {r.LastModMissing:N0}, wrong offset {r.WrongOffset:N0}");
         if (r.Offsets.Count > 0) Console.WriteLine($"  lastmod offsets: {string.Join(", ", r.Offsets.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
-        Console.WriteLine($"  {r.Files} files, max {r.MaxUrlsInFile:N0} URLs and {r.MaxFileBytes / 1024.0 / 1024:N1} MB per file");
+        Console.WriteLine($"  {r.Files} files, max {r.MaxUrlsInFile:N0} URLs and {r.MaxFileBytes / 1024.0 / 1024:N1} MB (uncompressed) per file");
         if (r.Priorities.Count > 0) Console.WriteLine($"  <priority> values: {string.Join(", ", r.Priorities.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
         if (r.ChangeFreqs.Count > 0) Console.WriteLine($"  <changefreq> values: {string.Join(", ", r.ChangeFreqs.Select(p => $"{p.Key} ×{p.Value:N0}"))}");
         foreach (var e in r.Errors.Take(20)) Console.WriteLine($"  ERROR {e}");
@@ -239,4 +242,22 @@ public static partial class SitemapValidator
         foreach (var s in r.Samples) Console.WriteLine($"  {s}");
         Console.WriteLine(r.Ok ? "  Sitemaps are valid." : "  Sitemaps have errors.");
     }
+}
+
+/// <summary>Read-only pass-through stream that counts the bytes read.</summary>
+internal sealed class CountingStream(Stream inner) : Stream
+{
+    public long BytesRead { get; private set; }
+    public override int Read(byte[] buffer, int offset, int count) { var n = inner.Read(buffer, offset, count); BytesRead += n; return n; }
+    public override int Read(Span<byte> buffer) { var n = inner.Read(buffer); BytesRead += n; return n; }
+    public override bool CanRead => true;
+    public override bool CanSeek => false;
+    public override bool CanWrite => false;
+    public override long Length => throw new NotSupportedException();
+    public override long Position { get => BytesRead; set => throw new NotSupportedException(); }
+    public override void Flush() { }
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+    public override void SetLength(long value) => throw new NotSupportedException();
+    public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
 }
