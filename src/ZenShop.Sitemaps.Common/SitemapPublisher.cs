@@ -49,7 +49,7 @@ public sealed class SitemapPublisher
             var size = new FileInfo(staged).Length;
             totalBytes += size;
             if (!File.Exists(live)) { added.Add(name); changedBytes += size; }
-            else if (SameContent(staged, live)) unchanged.Add(name);
+            else if (SitemapFile.SameContent(staged, live)) unchanged.Add(name);
             else { changed.Add(name); changedBytes += size; }
         }
         if (Directory.Exists(_final))
@@ -75,9 +75,4 @@ public sealed class SitemapPublisher
         if (Directory.Exists(StagingFolder)) Directory.Delete(StagingFolder, recursive: true);
     }
 
-    private static bool SameContent(string a, string b)
-    {
-        if (new FileInfo(a).Length != new FileInfo(b).Length) return false;
-        return File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
-    }
 }

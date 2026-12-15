@@ -28,6 +28,12 @@ public static class SitemapFile
         }
     }
 
+    public static bool SameContent(string a, string b)
+    {
+        if (new FileInfo(a).Length != new FileInfo(b).Length) return false;
+        return File.ReadAllBytes(a).AsSpan().SequenceEqual(File.ReadAllBytes(b));
+    }
+
     public static Stream OpenRead(string path)
     {
         var file = File.OpenRead(path);

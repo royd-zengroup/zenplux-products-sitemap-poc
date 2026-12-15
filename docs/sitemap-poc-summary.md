@@ -4,7 +4,7 @@
 
 ## Summary
 
-Sitemaps for all our product pages can be produced by one simple daily job. On a full-size test copy of ZenPlus, with about 3 million live products, the job rebuilt every sitemap in 24 seconds. Every link was checked and correct.
+Sitemaps for all our product pages can be produced by one simple daily job. On a full-size test copy of ZenPlus, with about 3 million live products, the job rebuilt every sitemap in 24 seconds. Every link was checked and correct. Changes such as a new listing or a sale can also reach the sitemaps within seconds, without a full rebuild.
 
 I recommend asking the IT team to build this job for ZenLuxe and ZenPlus.
 
@@ -33,11 +33,13 @@ The daily job rebuilds every sitemap in under half a minute, and every check pas
 | --- | --- | --- |
 | Live products in the sitemaps | 2.95 million | 150,000 |
 | Time to rebuild all sitemaps | 24 seconds | 3 seconds |
+| Time for 20 changes to reach the sitemaps | about 5 seconds | about 2 seconds |
 | Memory used | under 500 MB | about 200 MB |
 | Sitemap files (compressed) | 45 MB in 72 files | 2.3 MB in 14 files |
 | Checks | all passed | all passed |
 
 - **Correct and complete:** every live product appeared exactly once, and no sold or expired product was listed. Every "last changed" time matched the database. Every sampled link opened the right page.
+- **Quick updates:** only the files that contain a changed product are rebuilt. A single new listing appears in the sitemaps in about 1 second; even thousands of changes take about 12 seconds on ZenPlus.
 - **Every file changes daily:** so many items sell each day that search engines will download all 45 MB of files daily. Compression keeps that small; uncompressed it would be 459 MB.
 
 ## What the real build must get right

@@ -12,6 +12,7 @@ try
         case "read-listed": await ReadListedCommand.RunAsync(cli); break;
         case "verify-web": return await VerifyWebCommand.RunAsync(cli);
         case "stats": await StatsCommand.RunAsync(cli); break;
+        case "changes": await ChangesCommand.RunAsync(cli); break;
         case "help": Console.WriteLine(Cli.Help); break;
         default:
             Console.Error.WriteLine($"Unknown command '{cli.Command}'.\n");

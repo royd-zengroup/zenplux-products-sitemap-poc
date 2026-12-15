@@ -82,6 +82,7 @@ public sealed class Cli
           read-listed   --shop X     Read all Listed items in keyset batches and print the timing.
           verify-web    --shop X     Request random Listed / Sold / odd-SKU product URLs from ZenShop.Web.
           stats        [--shop X]    Print item counts per status.
+          changes       --shop X     Make random live changes now (sales, delistings, price changes, new listings).
 
         Options:
           --shop zenluxe|zenplus     Which shop to work on.
@@ -89,6 +90,7 @@ public sealed class Cli
           seed:          --items N  --sellers N  --seed N  --odd-sku-rate 0.01  --batch-size N  --now 2026-12-01T00:00:00 (JST)
           simulate-day:  --days N  --new-item-rate R  --sell-rate R  --delist-rate R  --price-change-rate R
           read-listed:   --batch-size N
-          verify-web:    --base-url http://localhost:5102  --samples N
+          verify-web:    --base-url http://localhost:8180  --samples N
+          changes:       --count N (default 20: half sold, 10% delisted, 25% price changes, the rest new)  --report FILE
         """;
 }

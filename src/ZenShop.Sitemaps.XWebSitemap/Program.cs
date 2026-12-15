@@ -1,3 +1,7 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using Npgsql;
 using X.Web.Sitemap;
 using X.Web.Sitemap.Extensions;
@@ -15,8 +19,9 @@ using ZenShop.Sitemaps.Common;
 // - Url.Priority is a non-nullable double defaulting to 0.0 and is always written: we set the protocol default 0.5.
 // - SitemapGenerator splits at 5,000 URLs by default and holds every URL in memory (~2 GB for 3M): not used,
 //   we cut files ourselves and serialize each with Sitemap.ToXml().
-// - No gzip and no incremental updates. We gzip the library's XML ourselves, and the daily layout keeps
-//   file membership stable so that most files come out byte-identical from one day to the next.
+// - No gzip and no incremental updates. We gzip the library's XML ourselves. The daily layout keeps file
+//   membership stable, which lets the update command rebuild only the files that hold a changed item.
+// - The sitemap index writes lastmod as a date only (no time), so several updates on one day don't move it.
 // - lastmod: a UTC DateTime is written as +00:00; any other DateTime with the offset of the process time zone.
 //   An explicit offset is impossible (setting Url.LastMod is parsed back to a local DateTime). Our timestamps are
 //   JST wall clock and lastmod must be +09:00, so the job refuses to run unless the process time zone is JST.
@@ -32,6 +37,9 @@ try
         case "generate":
             await GenerateAsync(ctx);
             return 0;
+        case "update":
+            await UpdateAsync(ctx);
+            return 0;
         case "verify":
             Console.WriteLine($"Verifying {ctx.Shop} sitemaps in {SitemapPaths.ShopFolder(ctx.OutputRoot, ctx.Shop)}");
             var report = await SitemapValidator.ValidateAsync(ctx.ConnectionString, ctx.Shop,
@@ -44,6 +52,8 @@ try
 
                 Commands:
                   generate   Write the shop's product sitemaps and sitemap index, then publish them.
+                  update     Rebuild only the sitemap files that hold an item changed since the last generate/update
+                             (daily layout only), then the index.
                   verify     Check the published sitemaps against the database (and the web app, if running).
 
                 Options:
@@ -80,12 +90,8 @@ static async Task GenerateAsync(ToolContext ctx)
     var publisher = new SitemapPublisher(ctx.OutputRoot, shop);
     await using var db = NpgsqlDataSource.Create(ctx.ConnectionString);
 
-    Url ToUrl(int sellerId, string sku, DateTime updatedAt) => new()
-    {
-        Location = unescaped ? $"{baseUrl}{ProductUrl.PathPrefix}{sellerId}:{sku}" : ProductUrl.Absolute(baseUrl, sellerId, sku),
-        TimeStamp = SitemapTime.ForLibrary(updatedAt), // JST wall clock → written as +09:00
-        Priority = Priority,
-    };
+    var watermark = await SitemapState.ReadWatermarkAsync(db, shop);
+    Url ToUrl(int sellerId, string sku, DateTime updatedAt) => MakeUrl(baseUrl, unescaped, sellerId, sku, updatedAt);
 
     long urls = 0;
     var sitemaps = new List<SitemapInfo>();
@@ -112,10 +118,9 @@ static async Task GenerateAsync(ToolContext ctx)
                 var items = await ListingDayReader.ReadDayAsync(db, shop, day);
                 for (var part = 0; part * SitemapPaths.MaxUrlsPerFile < items.Count; part++)
                 {
-                    var slice = items.Skip(part * SitemapPaths.MaxUrlsPerFile).Take(SitemapPaths.MaxUrlsPerFile).ToList();
-                    var listed = slice.Where(i => i.Status == ItemStatus.Listed).Select(i => ToUrl(i.SellerId, i.Sku, i.UpdatedAt)).ToList();
+                    var (listed, lastChange) = DailyPart(items, part, baseUrl, unescaped);
                     if (listed.Count == 0) continue; // everything in this part has closed: no file
-                    await WriteSitemapAsync($"sitemap-{day:yyyy-MM-dd}-{part + 1}", listed, slice.Max(i => i.UpdatedAt));
+                    await WriteSitemapAsync(DailyName(day, part), listed, lastChange);
                 }
             }
         }
@@ -132,6 +137,9 @@ static async Task GenerateAsync(ToolContext ctx)
         new SitemapIndexGenerator().GenerateSitemapIndex(sitemaps, publisher.StagingFolder, SitemapPaths.IndexFileName);
         publisher.CompareWithLive().Print();
         publisher.Publish();
+        // Only the daily layout can be updated incrementally; any other run makes the next update refuse.
+        if (layout == "daily") new SitemapState(watermark, baseUrl, gzip, unescaped).Save(ctx.OutputRoot, shop);
+        else SitemapState.Delete(ctx.OutputRoot, shop);
     }
     catch
     {
@@ -141,3 +149,150 @@ static async Task GenerateAsync(ToolContext ctx)
 
     stats.Print(Tool, publisher.FinalFolder, urls);
 }
+
+static Url MakeUrl(string baseUrl, bool unescaped, int sellerId, string sku, DateTime updatedAt) => new()
+{
+    Location = unescaped ? $"{baseUrl}{ProductUrl.PathPrefix}{sellerId}:{sku}" : ProductUrl.Absolute(baseUrl, sellerId, sku),
+    TimeStamp = SitemapTime.ForLibrary(updatedAt), // JST wall clock → written as +09:00
+    Priority = Priority,
+};
+
+static string DailyName(DateTime day, int part) => $"sitemap-{day:yyyy-MM-dd}-{part + 1}";
+
+// One part of a listing day: the Listed items among the day's items [part*50k, (part+1)*50k), and the file's lastmod
+// (newest UpdatedAt of any item in the part, closed ones included). Shared by generate and update, so an updated
+// file is byte-identical to what a full generate would write.
+static (List<Url> Listed, DateTime LastChange) DailyPart(List<DayItem> dayItems, int part, string baseUrl, bool unescaped)
+{
+    var slice = dayItems.Skip(part * SitemapPaths.MaxUrlsPerFile).Take(SitemapPaths.MaxUrlsPerFile).ToList();
+    var listed = slice.Where(i => i.Status == ItemStatus.Listed).Select(i => MakeUrl(baseUrl, unescaped, i.SellerId, i.Sku, i.UpdatedAt)).ToList();
+    return (listed, slice.Max(i => i.UpdatedAt));
+}
+
+// Incremental rebuild of the daily layout. Finds the items changed since the last run (UpdatedAt index), maps each
+// to its listing day and part, and rewrites only those files plus the index. Each file is replaced by an atomic
+// rename, so the web server never serves a half-written file. Files whose items have all closed are deleted
+// after the new index is in place.
+static async Task UpdateAsync(ToolContext ctx)
+{
+    SitemapTime.RequireJstProcess();
+    var total = Stopwatch.StartNew();
+    var shop = ctx.Shop;
+    var state = SitemapState.Load(ctx.OutputRoot, shop)
+        ?? throw new InvalidOperationException($"No daily-layout run to update. Run first: generate --shop {shop.Slug()}");
+    var folder = SitemapPaths.ShopFolder(ctx.OutputRoot, shop);
+    var indexPath = Path.Combine(folder, SitemapPaths.IndexFileName);
+    if (!File.Exists(indexPath)) throw new InvalidOperationException($"{indexPath} is missing. Run: generate --shop {shop.Slug()}");
+    Console.WriteLine($"{Tool}: updating {shop} sitemaps changed since {state}");
+
+    await using var db = NpgsqlDataSource.Create(ctx.ConnectionString);
+    var newWatermark = await SitemapState.ReadWatermarkAsync(db, shop);
+
+    // 1. What changed: ids and listing days of items updated after the watermark.
+    var changed = new List<(long Id, DateTime Day)>();
+    await using (var cmd = db.CreateCommand("""
+        SELECT i.id, date_trunc('day', i.listed_at) FROM item i JOIN seller s ON s.id = i.seller_id
+        WHERE i.updated_at > @since AND s.shop = @shop
+        """))
+    {
+        cmd.Parameters.AddWithValue("since", state.Watermark);
+        cmd.Parameters.AddWithValue("shop", (short)shop);
+        await using var r = await cmd.ExecuteReaderAsync();
+        while (await r.ReadAsync()) changed.Add((r.GetInt64(0), r.GetDateTime(1)));
+    }
+    var findTime = total.Elapsed;
+    var days = changed.GroupBy(c => c.Day).OrderBy(g => g.Key).ToList();
+    Console.WriteLine($"  {changed.Count:N0} changed items on {days.Count} listing days (found in {findTime.TotalSeconds:F2}s)");
+    if (changed.Count == 0)
+    {
+        Console.WriteLine("  nothing to do");
+        return;
+    }
+
+    // 2. Rebuild the parts that hold a changed item: read the affected days, then build their files, several at once.
+    var index = ReadIndex(indexPath);
+    var dop = new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 8) };
+    var work = new System.Collections.Concurrent.ConcurrentBag<(DateTime Day, int Part, List<DayItem> Items)>();
+    await Parallel.ForEachAsync(days, dop, async (day, ct) =>
+    {
+        var items = await ListingDayReader.ReadDayAsync(db, shop, day.Key, ct);
+        var position = new Dictionary<long, int>(items.Count);
+        for (var i = 0; i < items.Count; i++) position[items[i].Id] = i;
+        foreach (var part in day.Select(c => position.TryGetValue(c.Id, out var p) ? p / SitemapPaths.MaxUrlsPerFile : -1).Where(p => p >= 0).Distinct())
+            work.Add((day.Key, part, items));
+    });
+    var readTime = total.Elapsed - findTime;
+
+    var results = new System.Collections.Concurrent.ConcurrentBag<PartResult>();
+    await Parallel.ForEachAsync(work, dop, async (w, ct) =>
+    {
+        var name = SitemapFile.Name(DailyName(w.Day, w.Part), state.Gzip);
+        var path = Path.Combine(folder, name);
+        var (listed, lastChange) = DailyPart(w.Items, w.Part, state.BaseUrl, state.Unescaped);
+        if (listed.Count == 0)
+        {
+            results.Add(new PartResult(name, "removed", lastChange, 0, 0));
+            return;
+        }
+
+        // The temp name keeps the real extension: SitemapFile gzips by name.
+        var tmp = Path.Combine(folder, $".tmp-{Environment.ProcessId}-{name}");
+        File.Delete(tmp);
+        await SitemapFile.WriteAsync(new Sitemap(listed).ToXml(), tmp);
+        var existed = File.Exists(path);
+        if (existed && SitemapFile.SameContent(tmp, path))
+        {
+            File.Delete(tmp);
+            results.Add(new PartResult(name, "identical", lastChange, listed.Count, 0));
+        }
+        else
+        {
+            var size = new FileInfo(tmp).Length;
+            File.Move(tmp, path, overwrite: true);
+            results.Add(new PartResult(name, existed ? "changed" : "added", lastChange, listed.Count, size));
+        }
+    });
+    List<string> Names(string kind) => results.Where(r => r.Kind == kind).Select(r => r.Name).Order(StringComparer.Ordinal).ToList();
+    var (added, rewritten, same) = (Names("added"), Names("changed"), Names("identical"));
+    var removed = Names("removed").Where(index.ContainsKey).ToList();
+    foreach (var r in results) { if (r.Kind == "removed") index.Remove(r.Name); else index[r.Name] = r.LastChange; }
+    var urls = results.Sum(r => r.Urls);
+    var bytes = results.Sum(r => r.Bytes);
+    var buildTime = total.Elapsed - findTime - readTime;
+
+    // 3. New index (atomic replace), then delete the files it no longer lists, then remember the new watermark.
+    var entries = index.OrderBy(e => SortKey(e.Key), StringComparer.Ordinal)
+        .Select(e => new SitemapInfo(new Uri(SitemapPaths.PublicUrl(state.BaseUrl, e.Key)), SitemapTime.ForLibrary(e.Value)))
+        .ToList();
+    var tmpIndex = $".tmp-{Environment.ProcessId}-{SitemapPaths.IndexFileName}";
+    File.Delete(Path.Combine(folder, tmpIndex));
+    new SitemapIndexGenerator().GenerateSitemapIndex(entries, folder, tmpIndex);
+    File.Move(Path.Combine(folder, tmpIndex), indexPath, overwrite: true);
+    foreach (var name in removed) File.Delete(Path.Combine(folder, name));
+    (state with { Watermark = newWatermark }).Save(ctx.OutputRoot, shop);
+
+    var filesTotal = index.Count;
+    Console.WriteLine($"  rebuilt {added.Count + rewritten.Count + same.Count} of {filesTotal + removed.Count} files ({urls:N0} URLs): " +
+                      $"{rewritten.Count} changed, {added.Count} added, {removed.Count} removed, {same.Count} identical");
+    foreach (var (label, names) in new[] { ("changed", rewritten), ("added", added), ("removed", removed) })
+        if (names.Count > 0) Console.WriteLine($"    {label}: {(names.Count <= 8 ? string.Join(", ", names) : string.Join(", ", names.Take(6)) + $", ... ({names.Count - 6} more)")}");
+    Console.WriteLine($"  {bytes / 1024.0 / 1024:N1} MB written, index rewritten ({filesTotal} files); " +
+                      $"reading the {days.Count} days took {readTime.TotalSeconds:F2}s, building the files {buildTime.TotalSeconds:F2}s");
+    Console.WriteLine($"{Tool}: update done in {total.Elapsed.TotalSeconds:F2}s; now includes changes up to {state with { Watermark = newWatermark }}");
+}
+
+// The published index as file name → lastmod (JST wall clock).
+static Dictionary<string, DateTime> ReadIndex(string path)
+{
+    XNamespace ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
+    return XDocument.Load(path).Root!.Elements(ns + "sitemap").ToDictionary(
+        e => Path.GetFileName(new Uri(e.Element(ns + "loc")!.Value).AbsolutePath),
+        e => DateTimeOffset.Parse(e.Element(ns + "lastmod")!.Value, CultureInfo.InvariantCulture).ToOffset(Jst.Offset).DateTime);
+}
+
+// Index order: by listing day, then part number (so part 10 sorts after part 9).
+static string SortKey(string name) =>
+    Regex.Match(name, @"^sitemap-(\d{4}-\d{2}-\d{2})-(\d+)\.") is { Success: true } m ? $"{m.Groups[1].Value}-{int.Parse(m.Groups[2].Value):D6}" : name;
+
+
+internal sealed record PartResult(string Name, string Kind, DateTime LastChange, long Urls, long Bytes);
