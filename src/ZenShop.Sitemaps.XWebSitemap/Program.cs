@@ -184,6 +184,7 @@ static async Task UpdateAsync(ToolContext ctx)
     var indexPath = Path.Combine(folder, SitemapPaths.IndexFileName);
     if (!File.Exists(indexPath)) throw new InvalidOperationException($"{indexPath} is missing. Run: generate --shop {shop.Slug()}");
     Console.WriteLine($"{Tool}: updating {shop} sitemaps changed since {state}");
+    foreach (var stale in Directory.GetFiles(folder, ".tmp-*")) File.Delete(stale); // left by an update that crashed
 
     await using var db = NpgsqlDataSource.Create(ctx.ConnectionString);
     var newWatermark = await SitemapState.ReadWatermarkAsync(db, shop);
@@ -209,26 +210,43 @@ static async Task UpdateAsync(ToolContext ctx)
         return;
     }
 
-    // 2. Rebuild the parts that hold a changed item: read the affected days, then build their files, several at once.
+    // 2. Rebuild the parts that hold a changed item. One reader loads the affected days one at a time and queues each
+    //    affected part's slice of items; a few workers build the files. The short queue bounds memory: only a few
+    //    days and parts are held at once, like generate's one-file-at-a-time.
     var index = ReadIndex(indexPath);
-    var dop = new ParallelOptions { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 8) };
-    var work = new System.Collections.Concurrent.ConcurrentBag<(DateTime Day, int Part, List<DayItem> Items)>();
-    await Parallel.ForEachAsync(days, dop, async (day, ct) =>
+    // Files built at once. Each 50k-URL file makes X.Web.Sitemap allocate ~140 MB (it serializes to one string),
+    // so more workers trade memory for speed; see the performance test in the README.
+    var workers = Math.Max(1, ctx.GetInt("workers") ?? Math.Clamp(Environment.ProcessorCount / 4, 1, 3));
+    var queue = System.Threading.Channels.Channel.CreateBounded<(DateTime Day, int Part, List<DayItem> Slice)>(workers);
+    var readTime = TimeSpan.Zero;
+    var reader = Task.Run(async () =>
     {
-        var items = await ListingDayReader.ReadDayAsync(db, shop, day.Key, ct);
-        var position = new Dictionary<long, int>(items.Count);
-        for (var i = 0; i < items.Count; i++) position[items[i].Id] = i;
-        foreach (var part in day.Select(c => position.TryGetValue(c.Id, out var p) ? p / SitemapPaths.MaxUrlsPerFile : -1).Where(p => p >= 0).Distinct())
-            work.Add((day.Key, part, items));
+        try
+        {
+            foreach (var day in days)
+            {
+                var t = Stopwatch.StartNew();
+                var items = await ListingDayReader.ReadDayAsync(db, shop, day.Key);
+                var position = new Dictionary<long, int>(items.Count);
+                for (var i = 0; i < items.Count; i++) position[items[i].Id] = i;
+                var parts = day.Select(c => position.TryGetValue(c.Id, out var p) ? p / SitemapPaths.MaxUrlsPerFile : -1)
+                               .Where(p => p >= 0).Distinct().Order().ToList();
+                readTime += t.Elapsed;
+                foreach (var part in parts)
+                    await queue.Writer.WriteAsync((day.Key, part, items.GetRange(part * SitemapPaths.MaxUrlsPerFile,
+                        Math.Min(SitemapPaths.MaxUrlsPerFile, items.Count - part * SitemapPaths.MaxUrlsPerFile))));
+            }
+            queue.Writer.Complete();
+        }
+        catch (Exception e) { queue.Writer.Complete(e); }
     });
-    var readTime = total.Elapsed - findTime;
-
     var results = new System.Collections.Concurrent.ConcurrentBag<PartResult>();
-    await Parallel.ForEachAsync(work, dop, async (w, ct) =>
+    var buildStart = total.Elapsed;
+    await Parallel.ForEachAsync(queue.Reader.ReadAllAsync(), new ParallelOptions { MaxDegreeOfParallelism = workers }, async (w, ct) =>
     {
         var name = SitemapFile.Name(DailyName(w.Day, w.Part), state.Gzip);
         var path = Path.Combine(folder, name);
-        var (listed, lastChange) = DailyPart(w.Items, w.Part, state.BaseUrl, state.Unescaped);
+        var (listed, lastChange) = DailyPart(w.Slice, 0, state.BaseUrl, state.Unescaped);
         if (listed.Count == 0)
         {
             results.Add(new PartResult(name, "removed", lastChange, 0, 0));
@@ -258,7 +276,8 @@ static async Task UpdateAsync(ToolContext ctx)
     foreach (var r in results) { if (r.Kind == "removed") index.Remove(r.Name); else index[r.Name] = r.LastChange; }
     var urls = results.Sum(r => r.Urls);
     var bytes = results.Sum(r => r.Bytes);
-    var buildTime = total.Elapsed - findTime - readTime;
+    await reader;
+    var rebuildTime = total.Elapsed - buildStart;
 
     // 3. New index (atomic replace), then delete the files it no longer lists, then remember the new watermark.
     var entries = index.OrderBy(e => SortKey(e.Key), StringComparer.Ordinal)
@@ -277,8 +296,8 @@ static async Task UpdateAsync(ToolContext ctx)
     foreach (var (label, names) in new[] { ("changed", rewritten), ("added", added), ("removed", removed) })
         if (names.Count > 0) Console.WriteLine($"    {label}: {(names.Count <= 8 ? string.Join(", ", names) : string.Join(", ", names.Take(6)) + $", ... ({names.Count - 6} more)")}");
     Console.WriteLine($"  {bytes / 1024.0 / 1024:N1} MB written, index rewritten ({filesTotal} files); " +
-                      $"reading the {days.Count} days took {readTime.TotalSeconds:F2}s, building the files {buildTime.TotalSeconds:F2}s");
-    Console.WriteLine($"{Tool}: update done in {total.Elapsed.TotalSeconds:F2}s; now includes changes up to {state with { Watermark = newWatermark }}");
+                      $"reading and rebuilding took {rebuildTime.TotalSeconds:F2}s ({readTime.TotalSeconds:F2}s of it reading {days.Count} days, {workers} files built at a time)");
+    Console.WriteLine($"{Tool}: update done in {total.Elapsed.TotalSeconds:F2}s, peak working set {Process.GetCurrentProcess().PeakWorkingSet64 / 1024 / 1024} MB; now includes changes up to {state with { Watermark = newWatermark }}");
 }
 
 // The published index as file name → lastmod (JST wall clock).
